@@ -15,6 +15,14 @@ public final class PigeonForegroundService extends Service {
     private final Handler main=new Handler(Looper.getMainLooper());
     private volatile boolean destroyed;
     private int activeStartId;
+    private final BroadcastReceiver idleChanges=new BroadcastReceiver(){
+        @Override public void onReceive(Context context,Intent intent){
+            if(!getSystemService(PowerManager.class).isDeviceIdleMode()){
+                LocalBridge bridge=PigeonRuntime.current();
+                if(bridge!=null)bridge.dozeExited();
+            }
+        }
+    };
     static synchronized void update(Context context,boolean enabled){
         if(requested==enabled)return;requested=enabled;
         try{Intent intent=new Intent(context,PigeonForegroundService.class);if(enabled)context.startForegroundService(intent);else context.stopService(intent);}catch(RuntimeException unavailable){requested=false;}
@@ -27,8 +35,11 @@ public final class PigeonForegroundService extends Service {
         try{context.getSystemService(NotificationManager.class).notify(73,notification);}catch(SecurityException notificationPermissionDenied){}
     }
     @Override public void onCreate(){super.onCreate();channels(this);Notification notification=new NotificationCompat.Builder(this,"pigeon_delivery").setSmallIcon(android.R.drawable.ic_lock_lock).setContentTitle("Crypto Pigeon").setContentText("Listening for encrypted messages over Tor").setOngoing(true).setContentIntent(open(this)).setVisibility(NotificationCompat.VISIBILITY_PRIVATE).build();
-        if(Build.VERSION.SDK_INT>=34)startForeground(72,notification,ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING|ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);else startForeground(72,notification);
+        if(Build.VERSION.SDK_INT>=34)startForeground(72,notification,ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING);else startForeground(72,notification);
         running=true;bootstrapLease=packet(this,120000);
+        androidx.core.content.ContextCompat.registerReceiver(this,idleChanges,
+            new IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED),
+            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED);
     }
     @Override public int onStartCommand(Intent intent,int flags,int startId){
         activeStartId=startId;
@@ -36,7 +47,15 @@ public final class PigeonForegroundService extends Service {
         return START_STICKY;
     }
     @Override public IBinder onBind(Intent intent){return null;}
-    @Override public void onDestroy(){destroyed=true;running=false;requested=false;lifecycle.shutdownNow();if(bootstrapLease!=null)bootstrapLease.close();LocalBridge bridge=PigeonRuntime.current();if(bridge!=null)bridge.deliveryStopped();stopForeground(STOP_FOREGROUND_REMOVE);super.onDestroy();}
+    @Override public void onTimeout(int startId){onTimeout(startId,0);}
+    @Override public void onTimeout(int startId,int foregroundServiceType){
+        if(activeStartId!=startId)return;
+        LocalBridge bridge=PigeonRuntime.current();
+        if(bridge!=null)bridge.deliveryTimedOut();
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelfResult(startId);
+    }
+    @Override public void onDestroy(){unregisterReceiver(idleChanges);destroyed=true;running=false;requested=false;lifecycle.shutdownNow();if(bootstrapLease!=null)bootstrapLease.close();LocalBridge bridge=PigeonRuntime.current();if(bridge!=null)bridge.deliveryStopped();stopForeground(STOP_FOREGROUND_REMOVE);super.onDestroy();}
     static ActivityLease packet(Context context){return packet(context,180000);}
     private static ActivityLease packet(Context context,long timeout){return new ActivityLease(context,timeout);}
     static final class ActivityLease implements AutoCloseable {

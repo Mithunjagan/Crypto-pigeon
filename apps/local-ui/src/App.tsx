@@ -1,16 +1,17 @@
 import { VaultGate, FragmentShield, shardStorageKey } from "./VaultGate";
+import { nativeFetch } from "./nativeFetch";
 import {readVaultShards,rememberVaultShard} from './vaultFragments';
 import {SovereignStorageSheet,saveSovereignFile,readSovereignFile,base64Bytes,useTapGesture} from './SovereignStorage';
 import { UidBadge } from "./UidBadge";
 import { RelayRoutes } from "./RelayRoutes";
 import { PeerScanner } from "./PeerScanner";
 import { MessageBubble } from "./MessageBubble";
+import { ChatComposer } from "./ChatComposer";
 import { TransportPrivacy } from "./TransportPrivacy";
 import { BackgroundDelivery } from "./BackgroundDelivery";
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import {
   Plus,
-  ArrowUp,
   Mic,
   Settings,
   Shield,
@@ -37,14 +38,33 @@ import {
   User,
   HardDriveUpload,
   SlidersHorizontal,
+  Delete,
 } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { Avatar, Brand, Sheet, PrivacyNote, Waveform, spring, pageTransition } from "./ui";
 import {installBackNavigation} from './backNavigation';
 import {useBackAction} from './useBackNavigation';
+import { androidWebView, quickTransition, CosmicHorizon, SPRING_SHEET, SwipeableRow, TactileButton } from "./motion/primitives";
 
 const queuedMessageNotice =
   "Message queued. It will retry while the app is open and your vault is unlocked.";
+
+const inboxFilters = ["All", "Direct Tor", "Unread", "Verified"] as const;
+type InboxFilter = (typeof inboxFilters)[number];
+type ConversationSummary = { preview: string; timestamp: number; unread: number };
+
+function sameFields(left: Record<string, unknown>, right: Record<string, unknown>) {
+  return Object.keys(left).length === Object.keys(right).length
+    && Object.keys(left).every(key => left[key] === right[key]);
+}
+function retainRows(current: any[], next: any[], key: string) {
+  const previous = new Map(current.map(row => [row[key], row]));
+  const stable = next.map(row => {
+    const old = previous.get(row[key]);
+    return old && sameFields(old, row) ? old : row;
+  });
+  return stable.length === current.length && stable.every((row, index) => row === current[index]) ? current : stable;
+}
 
 export default function App() {
   const [csrfToken, setCsrfToken] = useState<string | null>(null);
@@ -54,6 +74,8 @@ export default function App() {
 
   const [quickLocked,setQuickLocked]=useState(false);
   const [showPin,setShowPin]=useState(false),[pin,setPin]=useState(""),[pinConfirm,setPinConfirm]=useState("");
+  const [pinFailure, setPinFailure] = useState(0);
+  const directAtPinLock = useRef(false);
   const [profile,setProfile]=useState({displayName:"",statusLine:""});
   const [peerTyping,setPeerTyping]=useState(false);
   const lastTyping=useRef(0),lastRead=useRef(""),incomingSeen=useRef(new Set<string>());
@@ -84,12 +106,27 @@ export default function App() {
   const holdRef = useRef<number | undefined>(undefined);
   const heldRecordingRef = useRef(false);
   const recordingHeldActiveRef = useRef(false);
+  const recordingOrigin = useRef<{ x: number; y: number } | null>(null);
+  const recordingLocked = useRef(false);
+  const [voiceGesture, setVoiceGesture] = useState<"holding" | "locked" | null>(null);
   const [sessionUnavailable, setSessionUnavailable] = useState(false);
   const [sending, setSending] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [contactSearch, setContactSearch] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const [inboxFilter, setInboxFilter] = useState<InboxFilter>("All");
+  const [swipedContact, setSwipedContact] = useState<string | null>(null);
+  const [inboxScrolled, setInboxScrolled] = useState(false);
+  const [inboxRevision, setInboxRevision] = useState(0);
+  const [conversationSummaries, setConversationSummaries] = useState<Record<string, ConversationSummary>>({});
+  const viewedConversationAt = useRef(new Map<string, number>());
+  const inboxOpenedAt = useRef(Date.now());
+  const privacySection = useRef<HTMLElement>(null);
+  const [showPrivacySection, setShowPrivacySection] = useState(false);
   const sendingRef = useRef(false);
   const optimisticRef = useRef(new Map<string, any>());
+  const messageRead = useRef(0), appliedMessageRead = useRef(0);
   const syncInFlightRef = useRef<Promise<{
     ok: boolean;
     status?: number;
@@ -115,22 +152,39 @@ export default function App() {
   const [selectedContact, setSelectedContact] = useState<any | null>(null);
   selectedConversationRef.current = selectedContact?.conversation_id ?? null;
   const [messages, setMessages] = useState<any[]>([]);
-  const [inputText, setInputText] = useState("");
   const [newContactUsername, setNewContactUsername] = useState("");
+  const [invitePreview,setInvitePreview]=useState<{uri:string;username:string;publicUid:string;torReady:boolean}|null>(null);
+  const [inviteValidation,setInviteValidation]=useState("");
+  const signedCandidate=/^pigeon:/i.test(newContactUsername.trim());
+  const validPreview=invitePreview?.uri===newContactUsername.trim()?invitePreview:null;
   const [incomingRequests, setIncomingRequests] = useState<any[]>([]);
   const [decidingRequest, setDecidingRequest] = useState<string | null>(null);
   const pendingInvitesRef = useRef(new Set<string>());
 
   // UI Panels
   const [showSettings, setShowSettings] = useState(false);
+  useEffect(() => {
+    if (!showSettings || !showPrivacySection) return;
+    const request = requestAnimationFrame(() => {
+      privacySection.current?.scrollIntoView({ block: "start" });
+      setShowPrivacySection(false);
+    });
+    return () => cancelAnimationFrame(request);
+  }, [showSettings, showPrivacySection]);
+  useEffect(() => {
+    if (searchOpen) searchInput.current?.focus();
+  }, [searchOpen]);
   const [showAddContact, setShowAddContact] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [relayStatus, setRelayStatus] = useState<
     "checking" | "online" | "offline"
   >("checking");
-  const [transportInfo,setTransportInfo]=useState<{mode:string;activeTransport:string;serverless:boolean;bootstrapPercent:number}|null>(null);
-  useEffect(()=>{setTransportInfo(null);if(vaultState!=="unlocked"||quickLocked)return;let live=true;const load=async()=>{try{const response=await apiFetch('/api/transport/status');if(response.ok){const value=await response.json();if(live)setTransportInfo(value);}}catch{}};void load();const timer=setInterval(()=>void load(),5000);return()=>{live=false;clearInterval(timer);};},[vaultState,quickLocked]);
+  const [transportInfo,setTransportInfo]=useState<{mode:string;activeTransport:string;serverless:boolean;bootstrapPercent:number;clockSkew?:boolean}|null>(null);
+  useEffect(()=>{setTransportInfo(null);if(vaultState!=="unlocked"||quickLocked)return;let live=true;const load=async()=>{try{const response=await apiFetch('/api/transport/status');if(response.ok){const value=await response.json();if(live)setTransportInfo(current => current
+        && current.mode===value.mode && current.activeTransport===value.activeTransport
+        && current.serverless===value.serverless && current.bootstrapPercent===value.bootstrapPercent
+        && current.clockSkew===value.clockSkew ? current : value);}}catch{}};void load();const timer=setInterval(()=>void load(),5000);return()=>{live=false;clearInterval(timer);};},[vaultState,quickLocked]);
 
   // Registration / Activation
   const [registrationState, setRegistrationState] = useState<
@@ -316,7 +370,6 @@ export default function App() {
   useEffect(() => {
     if (selectedContact) {
       setMessages([]);
-      setInputText("");
       setTimer(selectedContact.disappearing_seconds || 0);
       void loadMessages(selectedContact.conversation_id);
     }
@@ -329,7 +382,7 @@ export default function App() {
     if(!list||!conversation||!lastMessage?.message_id)return;
     const first=scrolledConversationRef.current!==conversation;
     const nearEnd=list.scrollHeight-list.scrollTop-list.clientHeight<160;
-    if(first||nearEnd||lastMessage.direction==='sent')list.scrollTo({top:list.scrollHeight,behavior:first||reducedMotion?'auto':'smooth'});
+    if(first||nearEnd||lastMessage.direction==='sent')list.scrollTo({top:list.scrollHeight,behavior:first||reducedMotion||androidWebView?'auto':'smooth'});
     scrolledConversationRef.current=conversation;
   },[lastMessage?.message_id,selectedContact?.conversation_id,mobilePane,isMobile,reducedMotion]);
   useEffect(()=>installBackNavigation(window),[]);
@@ -340,7 +393,7 @@ export default function App() {
       const hash = providedSecret ?? window.location.hash.slice(1);
       let res;
       if (hash) {
-        res = await fetch("/api/bootstrap", {
+        res = await nativeFetch("/api/bootstrap", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ secret: hash }),
@@ -389,8 +442,37 @@ export default function App() {
       headers.set("Content-Type", "application/json");
     }
     options.headers = headers;
-    return fetch(path, options);
+    return nativeFetch(path, options);
   };
+
+  useEffect(()=>{
+    if(vaultState!=="unlocked"||quickLocked)return;
+    const receive=()=>{
+      const uri=(window as any).CryptoPigeonFiles?.takeInvite?.();
+      if(typeof uri==="string"&&uri){setNewContactUsername(uri);setShowAddContact(true);}
+    };
+    window.addEventListener("cp-invite-ready",receive);
+    receive();
+    return()=>window.removeEventListener("cp-invite-ready",receive);
+  },[vaultState,quickLocked]);
+  useEffect(()=>{
+    setInvitePreview(null);setInviteValidation("");
+    if(!showAddContact||!signedCandidate||vaultState!=="unlocked"||quickLocked||!csrfToken)return;
+    const uri=newContactUsername.trim(),controller=new AbortController();
+    if(uri.length>4096){setInviteValidation("This invite link is too long. Ask for a new copy.");return;}
+    setInviteValidation("Checking the invite signature...");
+    const timeout=window.setTimeout(()=>controller.abort("timeout"),4000);
+    void apiFetch("/api/contacts/invite-preview",{method:"POST",body:JSON.stringify({uri}),signal:controller.signal})
+      .then(async response=>{
+        const value=await response.json();
+        if(controller.signal.aborted)return;
+        if(!response.ok){setInviteValidation(value.error==="SELF_INVITE"?"This is your own invite.":value.error==="CONTACT_BLOCKED"?"This contact is blocked.":"This invite is invalid. Ask your contact for a fresh copy.");return;}
+        setInvitePreview({uri,...value});setInviteValidation("");
+      }).catch(()=>{
+        if(!controller.signal.aborted||controller.signal.reason==="timeout")setInviteValidation("Could not check this invite. Paste it again to retry.");
+      }).finally(()=>clearTimeout(timeout));
+    return()=>{clearTimeout(timeout);controller.abort();};
+  },[newContactUsername,signedCandidate,showAddContact,vaultState,quickLocked,csrfToken]);
 
   const relayDown =
     "Can't reach the relay. Your vault and messages on this device are safe. Check the relay route in Settings.";
@@ -406,11 +488,16 @@ export default function App() {
       RELAY_BACKUP_UNAVAILABLE: "Can't reach the relay to read your backup. Nothing on this device was changed. Try again when the relay is reachable.",
       BACKUP_NOT_FOUND_OR_INVALID_CREDENTIALS: "No backup matches that Vault ID and passphrase. Check both and try again.",
       INVALID_VAULT_CREDENTIALS: "Vault ID or master passphrase is incorrect.",
+      DEVICE_KEYSTORE_BUSY: "Android Keystore is busy. Wait a moment before trying again.",
+      DEVICE_KEYSTORE_TIMEOUT: "Android Keystore did not respond. Restart this phone if the problem persists.",
+      DEVICE_SEAL_UNAVAILABLE: "This phone could not hardware-seal the vault. Choose Advanced: External recovery file to continue.",
+      DEVICE_KEYSTORE_INTERRUPTED: "Android Keystore stopped the request. Try again.",
+      VAULT_CREATION_TIMEOUT: "Vault creation timed out. Reopen the app before trying again.",
       VAULT_ID_ALREADY_ON_DEVICE: "A vault with this ID is already saved on this phone. Use Unlock, or choose a different Vault ID for a new vault.",
       LOCK_BEFORE_VAULT_SWITCH: "Fully lock the current vault before opening or creating another one.",
       BROWSER_VAULT_SHARDS_INVALID: "The saved browser fragments could not be read. Keep your vault and segment files; do not clear app storage.",
       vault_already_exists: "This vault already exists. Use Unlock with its Vault ID and master passphrase.",
-      SHARD7_FILE_REQUIRED: "Load your segment file first: tap Segment 07’s top-right corner five times, then select the file.",
+      SHARD7_FILE_REQUIRED: "Select Load segment-07.cp7 Key, then choose your recovery key file.",
       SHARD7_FILE_MISMATCH: "That segment file belongs to another vault. Select this vault’s file and retry.",
       RESTORE_FAILED_CHECK_CREDENTIALS_AND_RELAY: "Restore failed. Check your Vault ID and passphrase, and that the relay is reachable.",
       INVALID_BACKUP_SIGNATURE: "The backup on the relay failed its integrity check, so it was not used.",
@@ -441,6 +528,7 @@ export default function App() {
       DEVICE_NOT_REGISTERED: "Choose your username in Settings to finish setting up this device.",
       TOR_NOT_READY: "Tor is still connecting. Wait for the connection indicator to reach 100%.",
       RELAY_DISABLED_IN_DIRECT_MODE: "Use a signed invite for direct messaging. Relay usernames need a configured relay route.",
+      CONTACT_BLOCKED: "This contact is blocked.",
       PINNED_INVITE_CHANGED: "This invite differs from your saved contact. Review their identity before changing the contact.",
       USERNAME_UNAVAILABLE: "Username is unavailable",
     } as Record<string, string>)[code || ""] ||
@@ -482,7 +570,8 @@ export default function App() {
   };
 
   const loadFragmentStatus = async () => {
-    const present = !!localStorage.getItem(shardStorageKey);
+    let present=false;
+    try{present=!!localStorage.getItem(shardStorageKey);}catch{/* Native vault can use its sealed mirror. */}
     try {
       const r = await fetch(
         "/api/vault/horcrux-status?clientPresent=" + present,
@@ -514,34 +603,57 @@ export default function App() {
     confirm: string,
     username?: string,
     shard7Payload?:string,
+    externalRecovery=false,
   ) => {
     if (mode === "create" && password !== confirm) {
       setErrorMsg("Passwords do not match");
       return;
     }
+    const nativeCreate = mode === "create" && Boolean((window as any).CryptoPigeonFiles);
+    if (nativeCreate && !csrfToken) {
+      setErrorMsg("The local vault service is starting. Try again in a moment.");
+      return;
+    }
+    const controller = nativeCreate ? new AbortController() : undefined;
+    const deadline = controller ? window.setTimeout(() => controller.abort(), 120_000) : undefined;
     setBusy(true);
     setErrorMsg(null);
     vaultEpochRef.current++;
     try {
+      let clientShard:string|undefined,clientShards:Record<string,string>|undefined,decoyClientShard:string|undefined;
+      try{
+        clientShard=localStorage.getItem(shardStorageKey)??undefined;
+        clientShards=readVaultShards();
+        decoyClientShard=localStorage.getItem("cp-decoy-shard-v1")??undefined;
+      }catch(error){
+        if(!(window as any).CryptoPigeonFiles)throw error;
+        clientShard=undefined;clientShards=undefined;
+      }
       const r = await apiFetch("/api/vault/" + mode, {
         method: "POST",
+        signal: controller?.signal,
         body: JSON.stringify({
           vaultId: vaultId || (!requiresVaultId ? "legacy-local" : ""),
           password,
           username,
           shard7Payload,
-          clientShard: localStorage.getItem(shardStorageKey) ?? undefined,
-          clientShards: readVaultShards(),
-          decoyClientShard: localStorage.getItem("cp-decoy-shard-v1") ?? undefined,
+          deviceSealed: nativeCreate ? !externalRecovery : undefined,
+          clientShard,clientShards,decoyClientShard,
           transferConfirmed: mode === "restore" ? true : undefined,
         }),
       });
       const data = await r.json();
       if (!r.ok) throw new Error(data.error || "Vault operation failed");
-      if (!data.decoySession&&(data.clientShard||data.vaultHandle))rememberVaultShard(data);
+      if(!data.decoySession&&(data.clientShard||data.vaultHandle)){
+        try{rememberVaultShard(data);}catch(error){
+          if(!(window as any).CryptoPigeonFiles)throw error;
+          setInfoMsg("Browser storage is unavailable. This device can reopen a vault with its hardware-sealed share.");
+        }
+      }
       if(data.shard7FileBytes){data.shard7FileBytes=null;setPendingCreation(true);setRegUsername(username||'');return;}
       setStorageSelected(false);
       setRestoreRequired(false);
+      if (data.deviceSealed) setRegUsername((username || "").toLowerCase());
       await bootstrapSession();
       if(data.onboardingPending){setShowSettings(true);setInfoMsg("Your vault is ready. Choose a username to finish setting up.");}
     } catch (e: any) {
@@ -550,9 +662,10 @@ export default function App() {
       setErrorMsg(
         e.message === "HORCRUX_INCOMPLETE_RESTORE_REQUIRED"
           ? "Part of your vault on this device is missing or damaged. Restore from your encrypted backup to get access back."
-          : errorMessage(e.message),
+          : errorMessage(controller?.signal.aborted ? "VAULT_CREATION_TIMEOUT" : e.message),
       );
     } finally {
+      if (deadline !== undefined) window.clearTimeout(deadline);
       setBusy(false);
     }
   };
@@ -565,7 +678,12 @@ export default function App() {
     setShowStorage(false);window.dispatchEvent(new Event('cp-vault-locked'));
     // Hide decrypted content immediately while the engine seals and syncs.
     setQuickLocked(false);setVaultState("locked");selectedConversationRef.current=null;
-    setInputText("");setMessages([]);setContacts([]);setSelectedContact(null);optimisticRef.current.clear();
+    setMessages([]);setContacts([]);setSelectedContact(null);optimisticRef.current.clear();
+    setConversationSummaries({});
+    viewedConversationAt.current.clear();
+    inboxOpenedAt.current = Date.now();
+    setSwipedContact(null);
+    setInboxFilter("All");
     setShowSettings(false);setShowSafety(false);setShowAddContact(false);setShowIdentity(false);setShowRequests(false);setShowTimer(false);
     if(mediaRecorderRef.current?.state==="recording")mediaRecorderRef.current.stop();
     try {
@@ -589,8 +707,7 @@ export default function App() {
         setShowIdentity(false);
         setShowRequests(false);
         setShowTimer(false);
-        setInputText("");
-        setSelectedContact(null);
+          setSelectedContact(null);
         setMessages([]);
         optimisticRef.current.clear();
         setContacts([]);
@@ -626,7 +743,7 @@ export default function App() {
       // Lock rotates CSRF; refresh before the import request.
       const session=await fetch('/api/session').then(r=>r.json());
       const storageDocumentUri=(window as any).CryptoPigeonFiles?.storageSelection?.()||undefined;
-      const response=await fetch('/api/vault/storage/import',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':session.csrfToken||csrfToken||''},body:JSON.stringify({storagePayload:base64Bytes(bytes),storageDocumentUri})});
+      const response=await nativeFetch('/api/vault/storage/import',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':session.csrfToken||csrfToken||''},body:JSON.stringify({storagePayload:base64Bytes(bytes),storageDocumentUri})});
       if(!response.ok){const result=await response.json();throw new Error(errorMessage(result.error||'Could not select storage file.'));}
       setStorageSelected(true);setShowStorage(false);setVaultState('locked');
     }finally{bytes.fill(0);}
@@ -647,9 +764,9 @@ export default function App() {
         const result = await res.json();
         if (result.clientShard)rememberVaultShard(result);
         setChangeVaultId("");
-        setInfoMsg(
-          "Passphrase changed. Save the new segment file before locking. Existing cloud copies may still use the previous passphrase.",
-        );
+        setInfoMsg(result.shard7FileBytes
+          ? "Passphrase changed. Save the new segment file before locking. Existing cloud copies may still use the previous passphrase."
+          : "Passphrase changed. Export fresh offline recovery files from Settings if you keep a portable backup.");
         setOldPassword("");
         setNewPassword("");
         setShowSettings(false);
@@ -695,8 +812,12 @@ export default function App() {
       if (res.ok) {
         const data = await res.json();
         if(epoch!==vaultEpochRef.current)return null;
-        setContacts(data);
-        setSelectedContact((current:any)=>current?data.find((c:any)=>c.contact_id===current.contact_id)||current:current);
+        setContacts(current => retainRows(current, data, "contact_id"));
+        setSelectedContact((current:any) => {
+          if (!current) return current;
+          const contact = data.find((row:any) => row.contact_id === current.contact_id);
+          return !contact || sameFields(current, contact) ? current : contact;
+        });
         return data;
       }
     } catch {
@@ -730,6 +851,7 @@ export default function App() {
   const handleAddContact = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
+      if(signedCandidate&&!validPreview)return;
       await establishSession(newContactUsername.trim());
       setNewContactUsername("");
       setShowAddContact(false);
@@ -760,6 +882,7 @@ export default function App() {
 
   const handleConversationRequest = async () => {
     try {
+      if(signedCandidate&&!validPreview)return;
       await sendInvitation(newContactUsername.trim());
       setNewContactUsername("");
     } catch (error: any) {
@@ -776,7 +899,7 @@ export default function App() {
       const res = await apiFetch("/api/conversations/requests");
       if (res.ok) {
         const requests=await res.json();if(epoch!==vaultEpochRef.current)return {ok:false};
-        setIncomingRequests(requests);
+        setIncomingRequests(current => retainRows(current, requests, "request_id"));
         return { ok: true, status: res.status };
       }
       return { ok: false, status: res.status };
@@ -821,23 +944,28 @@ export default function App() {
     }
   };
 
-  const loadMessages = async (contactId: string) => {
-    const epoch=vaultEpochRef.current;
+  const applyMessages = (conversation: string, rows: any[], request: number) => {
+    if (request < appliedMessageRead.current) return;
+    appliedMessageRead.current = request;
+    const saved = new Set(rows.map(row => row.message_id));
+    for (const [id, local] of optimisticRef.current)
+      if (local.conversation_id === conversation && saved.has(local.message_id)) optimisticRef.current.delete(id);
+    const next = [
+      ...rows.map(row => row.conversation_id ? row : { ...row, conversation_id: conversation }),
+      ...[...optimisticRef.current.values()].filter(row => row.conversation_id === conversation),
+    ];
+    setMessages(current => retainRows(current, next, "message_id"));
+  };
+
+  const loadMessages = async (conversation: string) => {
+    const epoch = vaultEpochRef.current;
+    const request = ++messageRead.current;
     try {
-      const res = await apiFetch(`/api/messages/${contactId}`);
+      const res = await apiFetch('/api/messages/' + conversation);
       if (res.ok) {
-        const data = await res.json();
-        if (epoch===vaultEpochRef.current&&selectedConversationRef.current === contactId) {
-          for (const [key, local] of optimisticRef.current)
-            if (data.some((m: any) => m.message_id === local.message_id))
-              optimisticRef.current.delete(key);
-          setMessages([
-            ...data,
-            ...[...optimisticRef.current.values()].filter(
-              (m) => m.conversation_id === contactId,
-            ),
-          ]);
-        }
+        const rows = await res.json();
+        if (Array.isArray(rows) && epoch === vaultEpochRef.current && selectedConversationRef.current === conversation)
+          applyMessages(conversation, rows, request);
       }
     } catch {
       console.error("Failed to load messages");
@@ -850,6 +978,7 @@ export default function App() {
     const operation = (async () => {
       try {
         const requestedConversation = selectedConversationRef.current;
+        const request = ++messageRead.current;
         const res = await apiFetch("/api/fetch-messages", {
           method: "POST",
           body: JSON.stringify({
@@ -866,19 +995,12 @@ export default function App() {
           data.conversationId === conversation &&
           Array.isArray(data.messages)
         ) {
-          for (const [key, local] of optimisticRef.current)
-            if (
-              data.messages.some((m: any) => m.message_id === local.message_id)
-            )
-              optimisticRef.current.delete(key);
-          setMessages([
-            ...data.messages,
-            ...[...optimisticRef.current.values()].filter(
-              (m) => m.conversation_id === conversation,
-            ),
-          ]);
+          applyMessages(conversation, data.messages, request);
         } else if (conversation) await loadMessages(conversation);
-        if (data.received > 0) void loadContacts();
+        if (data.received > 0) {
+          setInboxRevision(revision => revision + 1);
+          void loadContacts();
+        }
         if (data.sent > 0)
           setInfoMsg((current) =>
             current === queuedMessageNotice ? null : current,
@@ -913,83 +1035,103 @@ export default function App() {
   const quickLock=async()=>{
     if(mediaRecorderRef.current?.state==="recording"){setErrorMsg("Finish your voice note before locking");return;}
     const r=await apiFetch("/api/session/lock",{method:"POST"});
-    if(r.ok){setQuickLocked(true);setInputText("");setPin("");setShowSettings(false);setShowIdentity(false);setShowAddContact(false);setShowSafety(false);setShowRequests(false);setShowTimer(false);}
+    if(r.ok){directAtPinLock.current=transportInfo?.mode==="DIRECT_TOR_P2P";setQuickLocked(true);setPin("");setPinFailure(0);setConversationSummaries({});setSwipedContact(null);setShowSettings(false);setShowIdentity(false);setShowAddContact(false);setShowSafety(false);setShowRequests(false);setShowTimer(false);}
     else if(r.status===409){setPin("");setPinConfirm("");setShowPin(true);}
     else setErrorMsg("Could not quick lock");
   };
-  const handleSendMessage = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!inputText.trim() || !selectedContact || sendingRef.current) return;
-    haptic();
-    sendingRef.current = true;
-    setSending(true);
-    const conversationId = selectedContact.conversation_id,
-      submittedText = inputText;
-    const localId = "optimistic-" + crypto.randomUUID();
-    const optimistic = {
-      message_id: localId,
-      conversation_id: conversationId,
-      direction: "sent",
-      plaintext: submittedText,
-      sent_at: Date.now(),
-      status: "sending",
-    };
-    optimisticRef.current.set(localId, optimistic);
-    setInputText("");
-    setMessages((current) => [...current, optimistic]);
+  const updatePending = (id: string, conversation: string, updated?: any) => {
+    const previous = optimisticRef.current.get(id);
+    if (!previous) return;
+    if (updated) optimisticRef.current.set(id, updated);
+    else optimisticRef.current.delete(id);
+    if (selectedConversationRef.current !== conversation) return;
+    setMessages(current => {
+      const withoutPending = current.filter(row => row.message_id !== previous.message_id);
+      if (!updated || withoutPending.some(row => row.message_id === updated.message_id)) return withoutPending;
+      return current.map(row => row.message_id === previous.message_id ? updated : row);
+    });
+  };
+
+  const persistMessage = async (local: any, restoreDraft: boolean) => {
+    const epoch = vaultEpochRef.current;
+    const conversationId = local.conversation_id;
+    const id = local.message_id;
     try {
       const res = await apiFetch("/api/send", {
         method: "POST",
-        body: JSON.stringify({
-          conversationId,
-          plaintext: submittedText,
-        }),
+        body: JSON.stringify({ conversationId, plaintext: local.plaintext, clientMessageId: androidWebView ? id : undefined }),
       });
-      if (res.ok) {
-        const result = await res.json();
-        if (result.status === "queued") setInfoMsg(queuedMessageNotice);
-        if (result.backupSynced === false)
-          setErrorMsg(
-            "Message saved, but cloud backup did not sync. Retry backup in Settings.",
-          );
-        const delivered = {
-          ...optimistic,
-          message_id: result.messageId,
-          status: result.status,
-        };
-        optimisticRef.current.set(localId, delivered);
-        if (selectedConversationRef.current === conversationId)
-          setMessages((current) =>
-            current.map((m) => (m.message_id === localId ? delivered : m)),
-          );
-        await loadMessages(conversationId);
-      } else {
-        const data = await res.json();
-        optimisticRef.current.delete(localId);
-        if (selectedConversationRef.current === conversationId) {
-          setMessages((current) =>
-            current.filter((m) => m.message_id !== localId),
-          );
-          setInputText((current) => current || submittedText);
-        }
-        setErrorMsg(errorMessage(data.error || "Failed to send message"));
+      const result = await res.json();
+      if (epoch !== vaultEpochRef.current) return true;
+      if (!res.ok) {
+        if (androidWebView && res.status >= 500) throw new Error("Send confirmation unavailable");
+        updatePending(id, conversationId, restoreDraft ? undefined : { ...local, status: "send_failed" });
+        setErrorMsg(errorMessage(result.error || "Failed to send message"));
+        return !restoreDraft;
       }
+      if (result.status === "queued" && !androidWebView) setInfoMsg(queuedMessageNotice);
+      if (result.backupSynced === false)
+        setErrorMsg("Message saved, but cloud backup did not sync. Retry backup in Settings.");
+      updatePending(id, conversationId, { ...local, message_id: result.messageId, status: result.status });
+      void loadMessages(conversationId);
+      return true;
     } catch {
-      optimisticRef.current.delete(localId);
-      if (selectedConversationRef.current === conversationId) {
-        setMessages((current) =>
-          current.filter((m) => m.message_id !== localId),
-        );
-        setInputText((current) => current || submittedText);
-      }
-      setErrorMsg(
-        "Send could not be confirmed. Check the conversation before retrying; your draft is restored.",
-      );
-    } finally {
-      sendingRef.current = false;
-      setSending(false);
+      if (epoch !== vaultEpochRef.current) return true;
+      updatePending(id, conversationId, androidWebView ? { ...local, status: "send_failed" } : undefined);
+      if (!androidWebView) setErrorMsg("Send could not be confirmed. Check the conversation before retrying; your draft is restored.");
+      return androidWebView;
     }
   };
+
+  const handleSendMessage = async (text: string): Promise<boolean> => {
+    const conversationId = selectedConversationRef.current;
+    if (!text.trim() || !conversationId || !androidWebView && sendingRef.current) return false;
+    haptic();
+    if (!androidWebView) {
+      sendingRef.current = true;
+      setSending(true);
+    }
+    const id = crypto.randomUUID();
+    const local = {
+      message_id: androidWebView ? id : "optimistic-" + id,
+      conversation_id: conversationId,
+      direction: "sent",
+      plaintext: text,
+      sent_at: Date.now(),
+      status: "sending",
+    };
+    optimisticRef.current.set(local.message_id, local);
+    setMessages(current => [...current, local]);
+    try {
+      return await persistMessage(local, true);
+    } finally {
+      if (!androidWebView) {
+        sendingRef.current = false;
+        setSending(false);
+      }
+    }
+  };
+
+  const retryMessage = useCallback(async (message: any) => {
+    if (selectedConversationRef.current !== message.conversation_id) return;
+    if (message.status === "send_failed") {
+      if (optimisticRef.current.get(message.message_id)?.status !== "send_failed") return;
+      const pending = { ...message, status: "sending" };
+      updatePending(message.message_id, message.conversation_id, pending);
+      await persistMessage(pending, false);
+      return;
+    }
+    try {
+      const res = await apiFetch("/api/outbox/retry", {
+        method: "POST",
+        body: JSON.stringify({ conversationId: message.conversation_id }),
+      });
+      if (!res.ok) throw new Error(await responseError(res, "Could not retry message."));
+      void loadMessages(message.conversation_id);
+    } catch (error) {
+      setErrorMsg(error instanceof Error ? error.message : "Could not retry message.");
+    }
+  }, [csrfToken]);
 
   const sendAttachment = async (
     file: Blob,
@@ -1007,18 +1149,27 @@ export default function App() {
     setErrorMsg(null);
     try {
       setInfoMsg("Encrypting and uploading…");
-      const bytes = new Uint8Array(await file.arrayBuffer()),
-        parts: string[] = [];
-      for (let i = 0; i < bytes.length; i += 32768)
-        parts.push(String.fromCharCode(...bytes.subarray(i, i + 32768)));
-      const encrypted = await apiFetch("/api/attachments/encrypt", {
-        method: "POST",
-        body: JSON.stringify({
-          filedataB64: btoa(parts.join("")),
-          filename,
-          mimeType: mimeType || "application/octet-stream",
-        }),
-      });
+      let encrypted:Response;
+      if ((window as any).CryptoPigeonFiles) {
+        encrypted=await apiFetch("/api/attachments/encrypt-stream",{
+          method:"POST",
+          headers:{"Content-Type":"application/octet-stream","X-Pigeon-Filename":encodeURIComponent(filename),
+            "X-Pigeon-Attachment-Type":mimeType || "application/octet-stream"},
+          body:file,
+        });
+      } else {
+        const bytes = new Uint8Array(await file.arrayBuffer()), parts: string[] = [];
+        for (let i = 0; i < bytes.length; i += 32768)
+          parts.push(String.fromCharCode(...bytes.subarray(i, i + 32768)));
+        encrypted = await apiFetch("/api/attachments/encrypt", {
+          method: "POST",
+          body: JSON.stringify({
+            filedataB64: btoa(parts.join("")),
+            filename,
+            mimeType: mimeType || "application/octet-stream",
+          }),
+        });
+      }
       if (!encrypted.ok)
         throw new Error(await responseError(encrypted, "File upload failed"));
       const attachmentManifest = await encrypted.json();
@@ -1087,6 +1238,8 @@ export default function App() {
         haptic();
         stream?.getTracks().forEach((track) => track.stop());
         setIsRecording(false);
+        setVoiceGesture(null);
+        recordingLocked.current = false;
         const blob = new Blob(audioChunksRef.current, {
           type: recorder.mimeType || "audio/webm",
         });
@@ -1101,6 +1254,8 @@ export default function App() {
       recorder.onerror = () => {
         stream?.getTracks().forEach((track) => track.stop());
         setIsRecording(false);
+        setVoiceGesture(null);
+        recordingLocked.current = false;
         setErrorMsg("Recording failed. Try again.");
       };
       haptic();
@@ -1110,6 +1265,8 @@ export default function App() {
       setIsRecording(true);
     } catch {
       stream?.getTracks().forEach((track) => track.stop());
+      setVoiceGesture(null);
+      recordingLocked.current = false;
       setErrorMsg(
         "Microphone unavailable. Allow microphone access in app settings and try again.",
       );
@@ -1119,19 +1276,92 @@ export default function App() {
     if (mediaRecorderRef.current?.state === "recording")
       mediaRecorderRef.current.stop();
   };
+  const cancelRecording = () => {
+    window.clearTimeout(holdRef.current);
+    recordingCancelledRef.current = true;
+    recordingHeldActiveRef.current = false;
+    recordingLocked.current = false;
+    recordingOrigin.current = null;
+    setVoiceGesture(null);
+    stopRecording();
+  };
 
   const chatOpen = !!selectedContact && (!isMobile || mobilePane === "chat");
   useBackAction(showTimer,()=>setShowTimer(false),50);
-  useBackAction(isRecording,()=>{recordingCancelledRef.current=true;recordingHeldActiveRef.current=false;stopRecording();},75);
+  useBackAction(isRecording || voiceGesture !== null,cancelRecording,75);
   useBackAction(isMobile&&chatOpen&&vaultState==='unlocked'&&!quickLocked,()=>{setMobilePane('contacts');setShowTimer(false);},10);
-  useBackAction(!!contactSearch&&!chatOpen&&vaultState==='unlocked'&&!quickLocked,()=>setContactSearch(''),5);
-  const filteredContacts = contacts.filter(
-    (contact) =>
-      !contactSearch ||
-      [contact.username, contact.displayName, contact.publicUid].some((v) =>
-        v?.toLowerCase().includes(contactSearch.toLowerCase()),
-      ),
-  );
+  useBackAction((!!contactSearch||searchOpen)&&(!isMobile||!chatOpen)&&vaultState==='unlocked'&&!quickLocked,()=>{
+    setContactSearch('');
+    setSearchOpen(false);
+    searchInput.current?.blur();
+  },5);
+  useBackAction(swipedContact!==null,()=>setSwipedContact(null),8);
+  const previewIds = contacts.filter(c=>c.identity_changed!==1 && c.conversation_id).map(c=>c.conversation_id).join(",");
+  useEffect(() => {
+    if (vaultState !== "unlocked" || quickLocked || !csrfToken || !previewIds) return;
+    let active = true;
+    const controller = new AbortController();
+    const hydrate = async () => {
+      for (const id of previewIds.split(",")) {
+        if (!active) return;
+        try {
+          const response = await apiFetch(`/api/messages/${id}`, { signal: controller.signal });
+          if (!response.ok) continue;
+          const rows = await response.json();
+          if (!active || !Array.isArray(rows)) continue;
+          const latest = rows.at(-1);
+          const since = viewedConversationAt.current.get(id) ?? inboxOpenedAt.current;
+          const summary = latest ? {
+            preview: String(latest.plaintext || (latest.attachment_id ? "Attachment" : "")).slice(0,240),
+            timestamp: latest.sent_at || latest.received_at || 0,
+            unread: rows.filter(row => row.direction === "received" && row.received_at > since).length,
+          } : { preview: "", timestamp: 0, unread: 0 };
+          setConversationSummaries(current => {
+            const previous = current[id];
+            return previous && sameFields(previous, summary) ? current : { ...current, [id]: summary };
+          });
+        } catch {
+          if (controller.signal.aborted) return;
+        }
+      }
+    };
+    const scheduled = window.setTimeout(() => void hydrate(), 180);
+    return () => { active = false; window.clearTimeout(scheduled); controller.abort(); };
+  },[vaultState,quickLocked,csrfToken,previewIds,inboxRevision]);
+
+  useEffect(() => {
+    const conversation = selectedContact?.conversation_id;
+    const latest = messages.at(-1);
+    if (vaultState!=="unlocked"||quickLocked||!chatOpen||!conversation||!latest||latest.conversation_id!==conversation) return;
+    viewedConversationAt.current.set(conversation, Date.now());
+    const summary = {
+      preview: String(latest.plaintext || (latest.attachment_id ? "Attachment" : "")).slice(0,240),
+      timestamp: latest.sent_at || latest.received_at || 0,
+      unread: 0,
+    };
+    setConversationSummaries(current => {
+      const old = current[conversation];
+      if (old?.preview === summary.preview && old.timestamp === summary.timestamp && !old.unread) return current;
+      return { ...current, [conversation]: summary };
+    });
+  },[vaultState,quickLocked,chatOpen,selectedContact?.conversation_id,messages]);
+
+  const filteredContacts = contacts.filter(contact => {
+    const matchesSearch = !contactSearch || [contact.username, contact.displayName, contact.publicUid]
+      .some(value=>value?.toLowerCase().includes(contactSearch.toLowerCase()));
+    if (!matchesSearch) return false;
+    if (inboxFilter === "Verified") return Boolean(contact.verified && contact.identity_changed !== 1);
+    if (inboxFilter === "Unread") return Boolean(conversationSummaries[contact.conversation_id]?.unread);
+    if (inboxFilter === "Direct Tor") return transportInfo?.mode === "DIRECT_TOR_P2P";
+    return true;
+  });
+  const openConversation = (contact:any, action?: "timer" | "safety") => {
+    setSwipedContact(null);
+    setSelectedContact(contact);
+    setMobilePane("chat");
+    setShowTimer(action === "timer");
+    if (action === "safety") setShowSafety(true);
+  };
   const timers = [
     [0, "Off"],
     [3600, "1 hour"],
@@ -1177,7 +1407,37 @@ export default function App() {
     }
   };
 
-  const relayText = !transportInfo?"Checking connection…":transportInfo.mode!=="RELAY_ONLY"?(transportInfo.serverless?"Direct Tor Onion P2P":`Tor connecting ${transportInfo.bootstrapPercent}%`):
+  const revokeContact=async(action:"block"|"remove")=>{
+    const contact=selectedContact;
+    if(!contact)return;
+    const detail=action==="block"?"Their messages and invites will be blocked.":"You can add them again with a new invite.";
+    if(!window.confirm((action==="block"?"Block ":"Remove ")+contactName(contact)+"? This deletes this device’s conversation and attachments. "+detail))return;
+    try{
+      const response=await apiFetch("/api/contacts/"+encodeURIComponent(contact.contact_id)+"/"+action,{method:"POST"});
+      if(!response.ok)throw new Error(await responseError(response,"Could not update the contact."));
+      selectedConversationRef.current=null;
+      setSelectedContact(null);setMessages([]);setShowSafety(false);setMobilePane("contacts");setPeerTyping(false);
+      await loadContacts();
+    }catch(error){setErrorMsg(error instanceof Error?error.message:"Could not update the contact.");}
+  };
+  const exportDiagnostics=async()=>{
+    try{
+      if((window as any).CryptoPigeonFiles){await saveSovereignFile("diagnostics");}
+      else {
+        const response=await apiFetch("/api/diagnostics/export",{method:"POST"});
+        if(!response.ok)throw new Error("Diagnostics unavailable.");
+        const body=JSON.stringify(await response.json(),null,2);
+        const url=URL.createObjectURL(new Blob([body],{type:"application/json"}));
+        const link=document.createElement("a");
+        link.href=url;link.download="crypto-pigeon-diagnostics.json";link.click();
+        setTimeout(()=>URL.revokeObjectURL(url),1000);
+      }
+      setInfoMsg("Redacted diagnostics exported.");
+    }catch(error){setErrorMsg(error instanceof Error?error.message:"Could not export diagnostics.");}
+  };
+
+  const torRoute = transportInfo?.mode === "DIRECT_TOR_P2P" || transportInfo?.mode === "HYBRID_TOR_RELAY";
+  const relayText = !transportInfo?"Checking connection…":torRoute?(transportInfo.serverless?"Direct Tor Onion P2P":`Tor connecting ${transportInfo.bootstrapPercent}%`):
     relayStatus === "online"
       ? "Up to date"
       : relayStatus === "offline"
@@ -1188,6 +1448,7 @@ export default function App() {
   if (quickLocked)
     return (
       <main className="session-screen">
+        <CosmicHorizon dome mood={errorMsg ? "warning" : "locked"} />
         <Brand />
         <motion.div
           className="session-card glass-panel"
@@ -1198,8 +1459,9 @@ export default function App() {
           <span className="lock-emblem">
             <KeyRound size={26} />
           </span>
-          <h1>Screen locked</h1>
+          <h1>Quick Lock</h1>
           <p>Your vault is still open. Enter your 4-digit PIN to continue.</p>
+          {directAtPinLock.current && <span className="relay-pill online"><span className="relay-dot" />UI locked · Direct Tor stays on</span>}
           <form
             className="stack"
             onSubmit={async (e) => {
@@ -1214,14 +1476,26 @@ export default function App() {
                 setErrorMsg(null);
                 lastRead.current = "";
                 void bootstrapSession();
-              } else
+              } else {
+                setPinFailure(n=>n+1);
                 setErrorMsg(
                   r.status === 429
                     ? "Too many attempts. Try again in 30 seconds."
                     : "Incorrect PIN.",
                 );
+              }
             }}
           >
+            <motion.div
+              className="pin-display"
+              key={pinFailure}
+              initial={false}
+              animate={pinFailure&&!reducedMotion ? { x: [0,-8,8,-5,5,0] } : { x: 0 }}
+              transition={androidWebView ? quickTransition : { duration: .25 }}
+            >
+            <div className="pin-dots" aria-hidden="true">
+              {[0,1,2,3].map(i=><i key={i} className={pin.length>i?"filled":""}/>)}
+            </div>
             <input
               aria-label="Session PIN"
               type="password"
@@ -1229,11 +1503,20 @@ export default function App() {
               pattern="[0-9]{4}"
               maxLength={4}
               autoComplete="off"
-              autoFocus
+              autoFocus={!isMobile}
               className="glass-input pin-input"
               value={pin}
               onChange={(e) => setPin(e.target.value.replace(/[^0-9]/g, ""))}
             />
+            </motion.div>
+            <div className="pin-keypad" aria-label="PIN keypad">
+              {[1,2,3,4,5,6,7,8,9].map(digit=>(
+                <TactileButton type="button" key={digit} onClick={()=>setPin(value=>(value+digit).slice(0,4))}>{digit}</TactileButton>
+              ))}
+              <span aria-hidden="true" />
+              <TactileButton type="button" onClick={()=>setPin(value=>(value+"0").slice(0,4))}>0</TactileButton>
+              <TactileButton type="button" aria-label="Delete PIN digit" onClick={()=>setPin(value=>value.slice(0,-1))}><Delete size={20}/></TactileButton>
+            </div>
             <button className="btn-primary" disabled={pin.length !== 4}>
               Unlock screen
             </button>
@@ -1334,27 +1617,24 @@ export default function App() {
             aria-hidden={isMobile && chatOpen}
             inert={isMobile && chatOpen}
           >
-            <header className="inbox-topbar">
+            <CosmicHorizon mood={relayStatus==="offline"?"warning":transportInfo?.serverless?"connected":torRoute?"connecting":"idle"} />
+            <header className={`inbox-topbar ${inboxScrolled ? "inbox-scrolled" : ""}`}>
+              <TactileButton type="button" className="icon-button" aria-label="Lock screen with PIN"
+                title="Lock screen with PIN (vault stays open)" onClick={quickLock}>
+                <KeyRound size={18}/>
+              </TactileButton>
               <Brand onClick={storageLogo}/>
               <div className="header-actions">
-                <button
-                  type="button"
-                  className="icon-button"
-                  aria-label="New connection"
-                  title="New connection"
-                  onClick={() => setShowAddContact(true)}
-                >
-                  <UserPlus size={19} />
-                </button>
-                <button
-                  type="button"
-                  className="icon-button"
-                  aria-label="Lock screen with PIN"
-                  title="Lock screen with PIN (vault stays open)"
-                  onClick={quickLock}
-                >
-                  <KeyRound size={18} />
-                </button>
+                <TactileButton type="button" className="icon-button" aria-label="Search" aria-expanded={searchOpen}
+                  onClick={() => {
+                    if (searchOpen) { setContactSearch(""); searchInput.current?.blur(); }
+                    setSearchOpen(!searchOpen);
+                  }}><Search size={18}/></TactileButton>
+                <TactileButton type="button" className="icon-button" aria-label={incomingRequests.length?`Requests, ${incomingRequests.length} new`:"Requests"}
+                  onClick={() => setShowRequests(true)}>
+                  <Inbox size={18}/>
+                  {incomingRequests.length>0&&<b className="request-badge">{incomingRequests.length}</b>}
+                </TactileButton>
                 <button
                   type="button"
                   disabled={busy}
@@ -1379,18 +1659,27 @@ export default function App() {
                 aria-label={`Connection status: ${relayText}`}
               >
                 <span className={`relay-dot ${relayStatus}`} />
-                {relayText}
+                {transportInfo?.serverless ? "Direct Tor" : torRoute ? `Tor ${transportInfo.bootstrapPercent}%` : relayText}
               </span>
             </div>
-            <label className="conversation-search">
+            {(!isMobile||searchOpen||contactSearch) && <motion.label className="conversation-search" initial={reducedMotion?false:{opacity:0,y:-4}} animate={{opacity:1,y:0}}>
               <Search size={18} />
               <input
+                ref={searchInput}
                 aria-label="Search conversations"
                 placeholder="Search by name or UID"
                 value={contactSearch}
                 onChange={(e) => setContactSearch(e.target.value)}
               />
-            </label>
+            </motion.label>}
+            <div className="inbox-filters" aria-label="Filter conversations">
+              {inboxFilters.map(filter=>(
+                <TactileButton type="button" key={filter} aria-pressed={inboxFilter===filter} onClick={()=>{setInboxFilter(filter);setSwipedContact(null);}}>
+                  {inboxFilter===filter && <motion.span className="filter-indicator" layoutId={androidWebView ? undefined : "inbox-filter-active"} />}
+                  {filter}
+                </TactileButton>
+              ))}
+            </div>
             {registrationState !== "success" && (
               <button
                 className="registration-prompt"
@@ -1412,20 +1701,21 @@ export default function App() {
               <span>Conversations</span>
               <span className="contact-count">{contacts.length}</span>
             </div>
-            <div className="contact-list">
+            <div className="contact-list" onScroll={event=>setInboxScrolled(event.currentTarget.scrollTop>8)}>
               {filteredContacts.length ? (
-                filteredContacts.map((contact) => (
-                  <motion.button
+                filteredContacts.map((contact) => {
+                  const summary = conversationSummaries[contact.conversation_id];
+                  return <SwipeableRow key={contact.contact_id} open={swipedContact===contact.contact_id}
+                    setOpen={open=>setSwipedContact(current=>open?contact.contact_id:current===contact.contact_id?null:current)}
+                    actions={<>
+                      <button type="button" aria-label={`Timer for ${contactName(contact)}`} onClick={()=>openConversation(contact,"timer")}><Clock3 size={16}/>Timer</button>
+                      <button type="button" aria-label={`Safety number for ${contactName(contact)}`} onClick={()=>openConversation(contact,"safety")}><ShieldCheck size={16}/>Safety</button>
+                      <button type="button" aria-label="Quick Lock" onClick={()=>{setSwipedContact(null);void quickLock();}}><LockKeyhole size={16}/>Lock</button>
+                    </>}>
+                  <TactileButton
                     type="button"
-                    key={contact.contact_id}
-                    whileTap={{ scale: 0.985 }}
-                    transition={spring}
                     className={`contact-row ${selectedContact?.contact_id === contact.contact_id ? "active" : ""}`}
-                    onClick={() => {
-                      setSelectedContact(contact);
-                      setMobilePane("chat");
-                      setShowTimer(false);
-                    }}
+                    onClick={() => openConversation(contact)}
                   >
                     <Avatar name={contactName(contact)} />
                     <span className="contact-copy">
@@ -1452,34 +1742,33 @@ export default function App() {
                       >
                         {contact.identity_changed === 1
                           ? "Safety number changed · tap to review"
-                          : contact.statusLine || `@${contact.username}`}
+                          : summary?.preview || contact.statusLine || `@${contact.username}`}
                       </span>
                     </span>
-                    {contact.disappearing_seconds > 0 && (
-                      <Clock3
-                        size={14}
-                        className="row-timer"
-                        aria-label="Disappearing messages on"
-                      />
-                    )}
-                  </motion.button>
-                ))
+                    <span className="contact-meta">
+                      {!!summary?.timestamp&&<time>{new Date(summary.timestamp).toLocaleTimeString(undefined,{hour:"2-digit",minute:"2-digit"})}</time>}
+                      {!!summary?.unread&&<span className="unread-pill" aria-label={`${summary.unread} unread`}>{summary.unread}</span>}
+                      {contact.disappearing_seconds>0&&<Clock3 size={14} className="row-timer" aria-label="Disappearing messages on"/>}
+                    </span>
+                  </TactileButton>
+                  </SwipeableRow>;
+                })
               ) : (
                 <div className="inbox-empty">
                   <div className="empty-orbit">
                     <MessageSquare size={28} strokeWidth={1.4} />
                   </div>
                   <h3>
-                    {contactSearch
+                    {contactSearch || inboxFilter !== "All"
                       ? "No conversations found"
                       : "No conversations yet"}
                   </h3>
                   <p>
-                    {contactSearch
-                      ? "Try another name or public UID."
+                    {contactSearch || inboxFilter !== "All"
+                      ? "Try another search or filter."
                       : "Invite someone with their public UID or QR code to start a private conversation."}
                   </p>
-                  {!contactSearch && (
+                  {!contactSearch && inboxFilter === "All" && (
                     <button
                       className="btn-primary"
                       onClick={() => setShowAddContact(true)}
@@ -1510,10 +1799,16 @@ export default function App() {
                   active: showIdentity,
                 },
                 {
-                  name: "Requests",
-                  icon: Inbox,
-                  action: () => setShowRequests(true),
-                  active: showRequests,
+                  name: "New connection",
+                  icon: Plus,
+                  action: () => setShowAddContact(true),
+                  active: showAddContact,
+                },
+                {
+                  name: "Privacy",
+                  icon: ShieldCheck,
+                  action: () => {setShowPrivacySection(true);setShowSettings(true);},
+                  active: false,
                 },
                 {
                   name: "Settings",
@@ -1526,32 +1821,22 @@ export default function App() {
                   type="button"
                   key={item.name}
                   whileTap={{ scale: 0.94 }}
-                  className={item.active ? "active" : ""}
-                  aria-label={
-                    item.name === "Requests" && incomingRequests.length
-                      ? `Requests, ${incomingRequests.length} new`
-                      : item.name
-                  }
+                  className={`${item.active ? "active" : ""} ${item.name==="New connection"?"dock-create":""} ${item.name==="Settings"?"dock-vault":""}`}
+                  aria-label={item.name}
                   aria-current={item.active ? "page" : undefined}
                   onClick={item.action}
                 >
                   {item.active && (
                     <motion.span
                       className="dock-indicator"
-                      layoutId="dock-active"
+                      layoutId={androidWebView ? undefined : "dock-active"}
                       transition={spring}
                     />
                   )}
                   <span className="dock-icon">
                     <item.icon size={20} strokeWidth={1.8} />
-                    {item.name === "Requests" &&
-                      incomingRequests.length > 0 && (
-                        <b className="request-badge">
-                          {incomingRequests.length}
-                        </b>
-                      )}
                   </span>
-                  <span aria-hidden="true">{item.name}</span>
+                  {item.name!=="New connection"&&<span aria-hidden="true" className={item.name==="Settings"?"visually-hidden":undefined}>{item.name}</span>}
                 </motion.button>
               ))}
             </nav>
@@ -1565,8 +1850,9 @@ export default function App() {
                 initial={reducedMotion?false:isMobile ? { x: "100%" } : { opacity: 0 }}
                 animate={isMobile ? { x: 0 } : { opacity: 1 }}
                 exit={isMobile ? { x: reducedMotion?0:"100%" } : { opacity: 0 }}
-                transition={reducedMotion?{duration:0}:pageTransition}
+                transition={reducedMotion?{duration:0}:isMobile?SPRING_SHEET:pageTransition}
               >
+                <CosmicHorizon mood={selectedContact?.identity_changed===1?"warning":transportInfo?.serverless?"connected":"idle"} />
                 {selectedContact ? (
                   <>
                     <header className="thread-header">
@@ -1637,7 +1923,7 @@ export default function App() {
                                 initial={{ opacity: 0, y: -4 }}
                                 animate={{ opacity: 1, y: 0 }}
                                 exit={{ opacity: 0, y: -4 }}
-                                transition={reducedMotion?{duration:0}:{duration:0.14}}
+                                transition={reducedMotion?{duration:0}:androidWebView?quickTransition:{duration:0.14}}
                               >
                                 <span className="menu-title">
                                   Disappearing messages
@@ -1662,6 +1948,8 @@ export default function App() {
                           )}
                         </AnimatePresence>
                       </div>
+                      <TactileButton type="button" className="icon-button thread-safety" aria-label="Safety number"
+                        onClick={()=>setShowSafety(true)}><ShieldCheck size={18}/></TactileButton>
                     </header>
                     {selectedContact.identity_changed === 1 && (
                       <div className="identity-warning" role="alert">
@@ -1722,7 +2010,8 @@ export default function App() {
                                 </span>
                               </div>
                             )}
-                            <MessageBubble msg={msg} enter={index===messages.length-1&&scrolledConversationRef.current===selectedContact?.conversation_id} />
+                            <MessageBubble msg={msg} enter={!androidWebView&&index===messages.length-1&&scrolledConversationRef.current===selectedContact?.conversation_id}
+                              onRetry={androidWebView ? retryMessage : undefined} />
                           </React.Fragment>
                         );
                       })}
@@ -1747,11 +2036,25 @@ export default function App() {
                               {Math.floor(recordingSeconds / 60)}:
                               {String(recordingSeconds % 60).padStart(2, "0")}
                             </span>
-                            <span className="recording-hint">Tap stop to send</span>
+                            <span className="recording-hint">
+                              {voiceGesture==="holding" ? "Slide left to cancel · up to lock" : "Tap stop to send"}
+                            </span>
                           </motion.div>
                         )}
                       </AnimatePresence>
-                      <form onSubmit={handleSendMessage} className="composer">
+                      <ChatComposer
+                        key={selectedContact.conversation_id}
+                        recording={isRecording}
+                        uploading={uploading}
+                        sending={sending}
+                        onTyping={() => {
+                          if (Date.now() - lastTyping.current > 2500) {
+                            lastTyping.current = Date.now();
+                            void control("typing");
+                          }
+                        }}
+                        onSend={handleSendMessage}
+                        actions={<>
                         <button
                           type="button"
                           className="icon-button attach-button"
@@ -1765,6 +2068,10 @@ export default function App() {
                             <Plus size={22} strokeWidth={1.8} />
                           )}
                         </button>
+                        <TactileButton type="button" className="icon-button composer-timer"
+                          aria-label="Choose disappearing timer" onClick={()=>setShowTimer(!showTimer)}>
+                          <Clock3 size={18}/>
+                        </TactileButton>
                         <input
                           type="file"
                           ref={fileInputRef}
@@ -1772,53 +2079,8 @@ export default function App() {
                           tabIndex={-1}
                           onChange={handleFileUpload}
                         />
-                        <textarea
-                          rows={1}
-                          aria-label="Message"
-                          placeholder={
-                            isRecording ? "Recording your voice…" : "Message"
-                          }
-                          disabled={isRecording}
-                          onKeyDown={(e) => {
-                            if (
-                              e.key === "Enter" &&
-                              !e.shiftKey &&
-                              !e.nativeEvent.isComposing
-                            ) {
-                              e.preventDefault();
-                              e.currentTarget.form?.requestSubmit();
-                            }
-                          }}
-                          value={inputText}
-                          onChange={(e) => {
-                            setInputText(e.target.value);
-                            if(e.target.value.trim()&&Date.now()-lastTyping.current>2500){lastTyping.current=Date.now();void control("typing");}
-                            e.target.style.height = "auto";
-                            e.target.style.height =
-                              Math.min(e.target.scrollHeight, 140) + "px";
-                          }}
-                        />
-                        <AnimatePresence mode="popLayout" initial={false}>
-                          {inputText.trim() && !isRecording ? (
-                            <motion.button
-                              key="send"
-                              type="submit"
-                              disabled={sending || uploading}
-                              aria-label="Send message"
-                              className="send-button"
-                              initial={{ opacity: 0, scale: 0.7 }}
-                              animate={{ opacity: 1, scale: 1 }}
-                              exit={{ opacity: 0, scale: 0.7 }}
-                              whileTap={{ scale: 0.9 }}
-                              transition={spring}
-                            >
-                              {sending ? (
-                                <Loader2 className="spin" size={18} />
-                              ) : (
-                                <ArrowUp size={20} strokeWidth={2.6} />
-                              )}
-                            </motion.button>
-                          ) : (
+                        </>}
+                        microphone={
                             <motion.button
                               key="mic"
                               type="button"
@@ -1829,30 +2091,49 @@ export default function App() {
                                   : "Record voice note"
                               }
                               disabled={uploading}
-                              initial={{ opacity: 0, scale: 0.7 }}
+                              initial={androidWebView ? false : { opacity: 0, scale: 0.7 }}
                               animate={{ opacity: 1, scale: 1 }}
-                              exit={{ opacity: 0, scale: 0.7 }}
+                              exit={androidWebView ? undefined : { opacity: 0, scale: 0.7 }}
                               whileTap={{ scale: 0.9 }}
                               transition={spring}
                               onPointerDown={(e) => {
                                 if (e.button !== 0 || isRecording) return;
                                 heldRecordingRef.current = false;
+                                recordingLocked.current = false;
+                                recordingOrigin.current = { x:e.clientX, y:e.clientY };
                                 holdRef.current = window.setTimeout(() => {
                                   heldRecordingRef.current = true;
                                   recordingHeldActiveRef.current = true;
+                                  setVoiceGesture("holding");
                                   void startRecording(true);
                                 }, 300);
                                 e.currentTarget.setPointerCapture(e.pointerId);
                               }}
+                              onPointerMove={(e)=>{
+                                const origin = recordingOrigin.current;
+                                if (!heldRecordingRef.current || !origin || recordingLocked.current) return;
+                                const left = origin.x - e.clientX;
+                                const up = origin.y - e.clientY;
+                                if (left > 64 && left > up) cancelRecording();
+                                else if (up > 60 && up >= left) {
+                                  recordingLocked.current = true;
+                                  setVoiceGesture("locked");
+                                  haptic();
+                                }
+                              }}
                               onPointerUp={() => {
                                 clearTimeout(holdRef.current);
-                                recordingHeldActiveRef.current = false;
-                                if (heldRecordingRef.current) stopRecording();
+                                recordingOrigin.current = null;
+                                if (!recordingLocked.current) {
+                                  recordingHeldActiveRef.current = false;
+                                  setVoiceGesture(null);
+                                  if (heldRecordingRef.current) stopRecording();
+                                }
                               }}
                               onPointerCancel={() => {
                                 clearTimeout(holdRef.current);
-                                recordingHeldActiveRef.current = false;
-                                if (heldRecordingRef.current) stopRecording();
+                                recordingOrigin.current = null;
+                                if (!recordingLocked.current && heldRecordingRef.current) cancelRecording();
                               }}
                               onClick={() => {
                                 if (heldRecordingRef.current) {
@@ -1870,9 +2151,8 @@ export default function App() {
                                 <Mic size={20} />
                               )}
                             </motion.button>
-                          )}
-                        </AnimatePresence>
-                      </form>
+                        }
+                      />
                       <span className="composer-footnote">
                         {uploading
                           ? "Encrypting attachment…"
@@ -1929,7 +2209,7 @@ export default function App() {
               Scan their signed QR to pin their keys on this device. Exchange
               invites in person or through a channel where you know who sent it.
             </p>
-            <PeerScanner onPeer={sendInvitation} />
+            <PeerScanner onPeer={async peer=>{if(!/^pigeon:/i.test(peer))throw new Error("This QR code does not contain a Crypto Pigeon invite.");setNewContactUsername(peer);}} />
           </div>
         )}
       </Sheet>
@@ -1996,8 +2276,7 @@ export default function App() {
       <Sheet
         open={showAddContact && vaultState === "unlocked" && !quickLocked}
         onClose={() => setShowAddContact(false)}
-        title="New connection"
-        eyebrow="Invite someone"
+        title="Add contact"
       >
         <form onSubmit={handleAddContact} className="stack">
           <label className="field-label">
@@ -2014,18 +2293,24 @@ export default function App() {
               onChange={(e) => setNewContactUsername(e.target.value)}
             />
           </label>
+          {inviteValidation&&<p role="status" className="field-help">{inviteValidation}</p>}
+          {validPreview&&<div className="settings-card" role="status">
+            <strong>{validPreview.username}</strong>
+            <p className="field-help">{validPreview.publicUid} · Invite signature verified</p>
+            <p className="field-help">{transportInfo?.serverless||validPreview.torReady?"Your Tor connection is ready.":"Your Tor connection is still starting. You can add the contact now."}</p>
+          </div>}
           <button
             type="button"
-            disabled={!newContactUsername.trim()}
+            disabled={!newContactUsername.trim()||(signedCandidate&&!validPreview)}
             className="btn-primary"
             onClick={handleConversationRequest}
           >
-            {newContactUsername.startsWith('pigeon://')?'Import signed invite':'Send relay request'} <ArrowUpRight size={17} />
+            {signedCandidate?'Confirm and add contact':'Send relay request'} <ArrowUpRight size={17} />
           </button>
           <p className="field-help">
             For serverless messaging, both people import each other's signed invite.
           </p>
-          <details className="settings-subsection">
+          {!signedCandidate&&<details className="settings-subsection">
             <summary>They already accepted?</summary>
             <p>
               Open the conversation now instead of waiting for it to appear.
@@ -2037,7 +2322,7 @@ export default function App() {
             >
               Open conversation <MessageSquare size={16} />
             </button>
-          </details>
+          </details>}
         </form>
         <div className="sheet-group">
           <h3 className="group-title">Or scan their QR code</h3>
@@ -2093,7 +2378,7 @@ export default function App() {
         <div className="safety-number">
           {selectedContact?.safety_number_hash ? (
             String(selectedContact.safety_number_hash)
-              .match(/.{1,4}/g)
+              .match(/.{1,5}/g)
               ?.map((block, i) => <code key={i}>{block}</code>)
           ) : (
             <p>Available once your secure session is set up.</p>
@@ -2130,10 +2415,17 @@ export default function App() {
         >
           <ShieldCheck size={17} /> I compared them. They match.
         </button>
+        <div className="route-options">
+          <button type="button" className="btn-secondary" onClick={()=>void revokeContact("remove")}>Remove contact</button>
+          <button type="button" className="btn-secondary danger" onClick={()=>void revokeContact("block")}>Block contact</button>
+        </div>
       </Sheet>
+      {transportInfo?.clockSkew&&<p role="alert" className="toast toast-error">
+        A contact rejected the message because your clocks differ. Enable automatic date and time and ask your contact to check theirs.
+      </p>}
       <SovereignStorageSheet open={showStorage&&vaultState==='unlocked'&&!quickLocked} onClose={()=>setShowStorage(false)} api={apiFetch} onImport={selectStorage} onError={setErrorMsg}/>
       <Sheet open={showPin && !quickLocked} onClose={()=>setShowPin(false)} title="Set a screen-lock PIN" eyebrow="Lock screen">
-        <p>The PIN hides this open session from people nearby. It does not close your vault; Fully lock does that.</p>
+        <p>Quick Lock hides the screen behind a 4-digit PIN. Direct Tor stays online to receive messages. Full Vault Lock wipes vault keys from memory and stops Tor.</p>
         <form className="stack" onSubmit={async e=>{e.preventDefault();if(pin!==pinConfirm){setErrorMsg("PINs do not match");return;}const r=await apiFetch("/api/session/pin",{method:"POST",body:JSON.stringify({pin})});if(r.ok){setPin("");setPinConfirm("");setShowPin(false);setInfoMsg("PIN saved. Use the key button to lock the screen.");}else setErrorMsg("Use exactly four digits");}}>
           <label className="field-label">New PIN<input aria-label="New session PIN" type="password" inputMode="numeric" required pattern="[0-9]{4}" maxLength={4} className="glass-input pin-input" value={pin} onChange={e=>setPin(e.target.value.replace(/[^0-9]/g,""))}/></label>
           <label className="field-label">Confirm PIN<input aria-label="Confirm session PIN" type="password" inputMode="numeric" required pattern="[0-9]{4}" maxLength={4} className="glass-input pin-input" value={pinConfirm} onChange={e=>setPinConfirm(e.target.value.replace(/[^0-9]/g,""))}/></label>
@@ -2196,8 +2488,8 @@ export default function App() {
               <KeyRound size={18} />
             </span>
             <span>
-              <strong>Lock screen with PIN</strong>
-              <small>Hides the app behind a 4-digit PIN. Your vault stays open and messages keep arriving.</small>
+              <strong>Quick Lock</strong>
+              <small>{(window as any).CryptoPigeonFiles&&transportInfo?.mode==="DIRECT_TOR_P2P"?"UI locked · Tor stays online":"UI locked · Vault stays open"}</small>
             </span>
             <button className="btn-secondary" onClick={()=>{setPin("");setPinConfirm("");setShowPin(true);}}>Set PIN</button>
           </div>
@@ -2206,11 +2498,11 @@ export default function App() {
               <LockKeyhole size={18} />
             </span>
             <span>
-              <strong>Fully lock vault</strong>
-              <small>Syncs a backup, then closes cryptographic access. Reopening needs your Vault ID and passphrase.</small>
+              <strong>Full Lock</strong>
+              <small>Wipes keys · Stops Tor</small>
             </span>
             <button className="btn-secondary danger" disabled={busy} onClick={handleLockVault}>
-              {busy ? "Locking…" : "Lock"}
+              {busy ? "Locking…" : "Full Lock"}
             </button>
           </div>
         </section>
@@ -2218,7 +2510,12 @@ export default function App() {
           <h3 className="settings-heading">
             <HardDriveUpload size={17} /> Backup
           </h3>
-          <p>An encrypted copy of your vault is kept on the relay so you can restore it on a new device.</p>
+          <p>{fragmentStatus?.deviceSealed
+            ? "This vault opens with your passphrase on this device. Export encrypted storage and its recovery segment to keep an offline backup."
+            : "Manage encrypted backups for this vault."}</p>
+          {androidWebView && <button type="button" className="btn-secondary" onClick={() => setShowStorage(true)}>
+            Storage and recovery files
+          </button>}
           <FragmentShield status={fragmentStatus} unlocked />
           <button
             className="btn-secondary"
@@ -2242,11 +2539,12 @@ export default function App() {
             <RefreshCw size={16} /> Back up now
           </button>
         </section>
-        <section className="settings-card">
+        <section className="settings-card" ref={privacySection}>
           <h3 className="settings-heading">
             <ShieldCheck size={17} /> Privacy
           </h3>
           <BackgroundDelivery api={apiFetch} open={showSettings} />
+          <button type="button" className="btn-secondary" onClick={()=>void exportDiagnostics()}>Export Redacted Diagnostics</button>
           <TransportPrivacy api={apiFetch} open={showSettings} />
         </section>
         <section className="settings-card">

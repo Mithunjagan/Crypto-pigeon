@@ -15,6 +15,8 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
+    minify: 'esbuild',
+    sourcemap: false,
     emptyOutDir: true,
     rollupOptions: {
       output: {

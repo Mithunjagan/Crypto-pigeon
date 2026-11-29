@@ -27,6 +27,11 @@ artifacts/keys/
 artifacts/checkpoints/
 artifacts/android-device-tools/
 artifacts/serverless-p2p/one-phone-*/
+
+# Keep QA reports reviewable. Raw device captures and scratch data stay local.
+/test-artifacts/**
+!/test-artifacts/*.md
+
 apps/mobile-android/.gradle/
 apps/mobile-android/.kotlin/
 apps/mobile-android/local.properties

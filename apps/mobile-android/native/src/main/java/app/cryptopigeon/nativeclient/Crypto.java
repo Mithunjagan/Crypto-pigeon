@@ -48,19 +48,57 @@ public final class Crypto {
         VaultKeys(VaultKeys source){kek=source.kek.clone();lookup=source.lookup.clone();backup=source.backup.clone();mask=source.mask.clone();writer=source.writer.clone();}
         @Override public void close(){wipe(kek,lookup,backup,mask,writer);}
     }
-    public static VaultKeys deriveVaultKeys(String vaultId,char[] password){
+    static final class VaultKdf {
+        static final VaultKdf DEFAULT = new VaultKdf(65536,3,1,19);
+        final int memory,iterations,parallelism,version;
+        VaultKdf(int memory,int iterations,int parallelism,int version) {
+            if(memory<65536||memory>262144||iterations<3||iterations>8||parallelism<1||parallelism>4||version!=19)
+                throw new IllegalArgumentException("INVALID_VAULT_KDF");
+            this.memory=memory;this.iterations=iterations;this.parallelism=parallelism;this.version=version;
+        }
+        org.json.JSONObject metadata() throws Exception {
+            return new org.json.JSONObject().put("m",memory).put("t",iterations).put("p",parallelism).put("version",version);
+        }
+        static VaultKdf read(org.json.JSONObject config) throws Exception {
+            if(!config.has("vaultKdf"))return DEFAULT;
+            org.json.JSONObject value=config.getJSONObject("vaultKdf");
+            return new VaultKdf(integer(value,"m"),integer(value,"t"),integer(value,"p"),integer(value,"version"));
+        }
+        private static int integer(org.json.JSONObject config,String name) throws Exception {
+            Object value=config.get(name);
+            if(!(value instanceof Number))throw new IllegalArgumentException("INVALID_VAULT_KDF");
+            Number number=(Number)value;
+            int result=number.intValue();
+            if(number.doubleValue()!=result)throw new IllegalArgumentException("INVALID_VAULT_KDF");
+            return result;
+        }
+    }
+    public static VaultKeys deriveVaultKeys(String vaultId,char[] password){return deriveVaultKeys(vaultId,password,VaultKdf.DEFAULT);}
+    static VaultKeys deriveVaultKeys(String vaultId,char[] password,VaultKdf cost){
         byte[] salt=sha256(concat(utf8("cp-vault-root-v1\0"),utf8(vaultId))),root=new byte[32];
-        byte[] passwordBytes=null;
+        // The UTF-8 encoder matches String.getBytes() for unpaired UTF-16 surrogates.
+        java.nio.ByteBuffer encoded=StandardCharsets.UTF_8.encode(java.nio.CharBuffer.wrap(password));
+        Argon2Parameters parameters=null;
         try{
-            passwordBytes=utf8(new String(password));
-            Argon2Parameters parameters=new Argon2Parameters.Builder(Argon2Parameters.ARGON2_id)
-                .withVersion(Argon2Parameters.ARGON2_VERSION_13).withMemoryAsKB(65536)
-                .withIterations(3).withParallelism(1).withSalt(salt).build();
+            parameters=new Argon2Parameters.Builder(Argon2Parameters.ARGON2_id)
+                .withVersion(cost.version).withMemoryAsKB(cost.memory)
+                .withIterations(cost.iterations).withParallelism(cost.parallelism).withSalt(salt).build();
             Argon2BytesGenerator generator=new Argon2BytesGenerator();generator.init(parameters);
-            generator.generateBytes(passwordBytes,root);
-            parameters.clear();
+            byte[] passwordBytes=new byte[encoded.remaining()];
+            try{encoded.get(passwordBytes);generator.generateBytes(passwordBytes,root);}
+            finally{wipe(passwordBytes);}
             return new VaultKeys(root,salt);
-        }finally{wipe(root,salt,passwordBytes);}
+        }finally{if(parameters!=null)parameters.clear();wipe(root,salt,encoded.array());}
+    }
+    static byte[] sqlCipherRawKey(byte[] key) {
+        byte[] raw=new byte[key.length*2+3];
+        raw[0]='x';raw[1]=39;raw[raw.length-1]=39;
+        String digits="0123456789abcdef";
+        for(int i=0;i<key.length;i++){
+            raw[2+i*2]=(byte)digits.charAt((key[i]&255)>>>4);
+            raw[3+i*2]=(byte)digits.charAt(key[i]&15);
+        }
+        return raw;
     }
     public static final class Sealed {
         public final byte[] nonce,ciphertext;

@@ -23,7 +23,10 @@ public final class NativeSignalStore implements SignalProtocolStore {
     private void exec(String sql,Object... values){vault.db().execSQL(sql,values);}
     private static IllegalStateException corrupt(Exception error){return new IllegalStateException("invalid_signal_record",error);}
     private byte[] record(String table,int id){return vault.blob("SELECT record FROM "+table+" WHERE prekey_id=?",String.valueOf(id));}
-    private void saveRecord(String table,int id,byte[] bytes){exec("INSERT INTO "+table+"(prekey_id,record) VALUES(?,?) ON CONFLICT(prekey_id) DO UPDATE SET record=excluded.record",id,bytes);}
+    private void saveRecord(String table,int id,byte[] bytes){
+        try{exec("INSERT INTO "+table+"(prekey_id,record) VALUES(?,?) ON CONFLICT(prekey_id) DO UPDATE SET record=excluded.record",id,bytes);}
+        finally{Crypto.wipe(bytes);}
+    }
 
     public JSONObject ensureIdentity() throws Exception {
         if(!vault.exists("SELECT 1 FROM signal_account WHERE singleton=1")){
@@ -47,19 +50,99 @@ public final class NativeSignalStore implements SignalProtocolStore {
                 vault.db().setTransactionSuccessful();
             }finally{vault.db().endTransaction();Crypto.wipe(authSeed);}
         }
-        IdentityKeyPair identity=getIdentityKeyPair();SignedPreKeyRecord signed=loadSignedPreKey(1);KyberPreKeyRecord fallback=loadKyberPreKey(1);
+        maintainPrekeys(System.currentTimeMillis(),0,0,true);
+        return prekeyBundle();
+    }
+
+    JSONObject prekeyBundle() throws Exception {
+        int currentId=currentPrekey();
+        IdentityKeyPair identity=getIdentityKeyPair();
+        SignedPreKeyRecord signed=loadSignedPreKey(currentId);KyberPreKeyRecord fallback=loadKyberPreKey(currentId);
         JSONObject out=new JSONObject().put("deviceId",deviceId()).put("signalDeviceId",1).put("registrationId",getLocalRegistrationId())
             .put("identityPublicKey",Crypto.b64(identity.getPublicKey().serialize())).put("deviceAuthPublicKey",Crypto.b64(vault.blob("SELECT public_key FROM device_auth_key WHERE singleton=1")))
             .put("signedPrekey",new JSONObject().put("id",signed.getId()).put("publicKey",Crypto.b64(signed.getKeyPair().getPublicKey().serialize())).put("signature",Crypto.b64(signed.getSignature())))
             .put("pqLastResortPrekey",kyberJson(fallback));
         JSONArray classical=new JSONArray(),pq=new JSONArray();
-        try(Cursor cursor=vault.query("SELECT prekey_id FROM signal_prekeys ORDER BY prekey_id LIMIT 100")){
+        try(Cursor cursor=vault.query("SELECT prekey_id FROM signal_prekeys ORDER BY prekey_id DESC LIMIT 100")){
             while(cursor.moveToNext()){PreKeyRecord key=loadPreKey(cursor.getInt(0));classical.put(new JSONObject().put("id",key.getId()).put("publicKey",Crypto.b64(key.getKeyPair().getPublicKey().serialize())));}
         }
-        try(Cursor cursor=vault.query("SELECT prekey_id FROM signal_kyber_prekeys WHERE prekey_id>=2 ORDER BY prekey_id LIMIT 100")){
+        try(Cursor cursor=vault.query("SELECT prekey_id FROM signal_kyber_prekeys WHERE prekey_id>=2 AND prekey_id<1000000000 ORDER BY prekey_id DESC LIMIT 100")){
             while(cursor.moveToNext())pq.put(kyberJson(loadKyberPreKey(cursor.getInt(0))));
         }
         return out.put("oneTimePrekeys",classical).put("pqOneTimePrekeys",pq);
+    }
+    int currentPrekey(){return prekeyState("current_id");}
+    int prekeyState(String column){
+        return Integer.parseInt(vault.text("SELECT "+column+" FROM signal_prekey_state WHERE singleton=1"));
+    }
+    void markOneTimePublished(String column,int id){
+        exec("UPDATE signal_prekey_state SET "+column+"=? WHERE singleton=1",id);
+    }
+    void markRotationPublished(long now,int id){
+        int previous=prekeyState("published_id");
+        vault.db().beginTransaction();
+        try{
+            exec("UPDATE signal_retired_prekeys SET retired_at=? WHERE prekey_id=?",now,previous);
+            exec("UPDATE signal_prekey_state SET published_id=? WHERE singleton=1",id);
+            vault.db().setTransactionSuccessful();
+        }finally{vault.db().endTransaction();}
+    }
+    boolean maintainPrekeys(long now,int desiredClassical,int desiredPq,boolean retainPublished) throws Exception {
+        boolean changed=false;
+        vault.db().beginTransaction();
+        try{
+            if(!vault.exists("SELECT 1 FROM signal_prekey_state WHERE singleton=1")){
+                exec("INSERT INTO signal_prekey_state VALUES(1,1,?,MAX(21,(SELECT COALESCE(MAX(prekey_id),0)+1 FROM signal_prekeys)),MAX(22,(SELECT COALESCE(MAX(prekey_id),0)+1 FROM signal_kyber_prekeys)),1,20,21)",loadSignedPreKey(1).getTimestamp());
+                changed=true;
+            }
+            int active=currentPrekey();
+            long rotated=Long.parseLong(vault.text("SELECT rotated_at FROM signal_prekey_state WHERE singleton=1"));
+            IdentityKeyPair identity=null;
+            if(PrekeyRotation.due(now,rotated)){
+                int next=active==1?PrekeyRotation.FIRST_ROTATED_ID:Math.incrementExact(active);
+                identity=getIdentityKeyPair();
+                ECPrivateKey key=ECPrivateKey.generate();
+                storeSignedPreKey(next,new SignedPreKeyRecord(next,now,new ECKeyPair(key.publicKey(),key),identity.getPrivateKey().calculateSignature(key.publicKey().serialize())));
+                generatePq(next,now,identity);
+                exec("INSERT INTO signal_retired_prekeys VALUES(?,?)",active,now);
+                exec("UPDATE signal_prekey_state SET current_id=?,rotated_at=? WHERE singleton=1",next,now);
+                changed=true;
+            }
+            int preserve=retainPublished?prekeyState("published_id"):0;
+            try(Cursor retired=vault.query("SELECT prekey_id FROM signal_retired_prekeys WHERE retired_at<=? AND prekey_id!=?",
+                String.valueOf(PrekeyRotation.expiryCutoff(now)),String.valueOf(preserve))){
+                List<Integer> expired=new ArrayList<>();
+                while(retired.moveToNext())expired.add(retired.getInt(0));
+                for(int id:expired){
+                    removeSignedPreKey(id);
+                    exec("DELETE FROM signal_kyber_prekeys WHERE prekey_id=?",id);
+                    exec("DELETE FROM signal_kyber_used WHERE prekey_id=?",id);
+                    exec("DELETE FROM signal_retired_prekeys WHERE prekey_id=?",id);
+                    changed=true;
+                }
+            }
+            int classical=Integer.parseInt(vault.text("SELECT COUNT(*) FROM signal_prekeys"));
+            int pq=Integer.parseInt(vault.text("SELECT COUNT(*) FROM signal_kyber_prekeys WHERE prekey_id>=2 AND prekey_id<1000000000"));
+            int addClassical=Math.max(desiredClassical,classical<10?20-classical:0);
+            int addPq=Math.max(desiredPq,pq<10?20-pq:0);
+            if(addClassical>0||addPq>0){
+                if(identity==null)identity=getIdentityKeyPair();
+                int one=prekeyState("next_one_time"),nextPq=prekeyState("next_pq");
+                for(int i=0;i<addClassical;i++){
+                    ECPrivateKey key=ECPrivateKey.generate();
+                    storePreKey(one,new PreKeyRecord(one,new ECKeyPair(key.publicKey(),key)));one++;
+                }
+                for(int i=0;i<addPq;i++)generatePq(nextPq++,now,identity);
+                exec("UPDATE signal_prekey_state SET next_one_time=?,next_pq=? WHERE singleton=1",one,nextPq);
+                changed=true;
+            }
+            vault.db().setTransactionSuccessful();
+        }finally{vault.db().endTransaction();}
+        return changed;
+    }
+    private void generatePq(int id,long now,IdentityKeyPair identity) throws Exception {
+        KEMKeyPair key=KEMKeyPair.generate(KEMKeyType.KYBER_1024);
+        storeKyberPreKey(id,new KyberPreKeyRecord(id,now,key,identity.getPrivateKey().calculateSignature(key.getPublicKey().serialize())));
     }
     private JSONObject kyberJson(KyberPreKeyRecord record) throws Exception {
         return new JSONObject().put("id",record.getId()).put("publicKey",Crypto.b64(record.getKeyPair().getPublicKey().serialize())).put("signature",Crypto.b64(record.getSignature()));
@@ -128,21 +211,21 @@ public final class NativeSignalStore implements SignalProtocolStore {
     @Override public boolean containsSession(SignalProtocolAddress remote){return vault.exists("SELECT 1 FROM signal_sessions WHERE contact_id=?",address(remote))&&loadSession(remote).hasSenderChain(0.0);}
     @Override public void deleteSession(SignalProtocolAddress remote){exec("DELETE FROM signal_sessions WHERE contact_id=?",address(remote));}
     @Override public void deleteAllSessions(String name){exec("DELETE FROM signal_sessions WHERE contact_id LIKE ?",name+".%");}
-    @Override public PreKeyRecord loadPreKey(int id) throws InvalidKeyIdException {byte[] bytes=record("signal_prekeys",id);if(bytes==null)throw new InvalidKeyIdException("prekey_missing");try{return new PreKeyRecord(bytes);}catch(Exception e){throw new InvalidKeyIdException(e);}}
+    @Override public PreKeyRecord loadPreKey(int id) throws InvalidKeyIdException {byte[] bytes=record("signal_prekeys",id);if(bytes==null)throw new InvalidKeyIdException("prekey_missing");try{return new PreKeyRecord(bytes);}catch(Exception e){throw new InvalidKeyIdException(e);}finally{Crypto.wipe(bytes);}}
     @Override public void storePreKey(int id,PreKeyRecord record){saveRecord("signal_prekeys",id,record.serialize());}
     @Override public boolean containsPreKey(int id){return record("signal_prekeys",id)!=null;}
     @Override public void removePreKey(int id){exec("DELETE FROM signal_prekeys WHERE prekey_id=?",id);}
-    @Override public SignedPreKeyRecord loadSignedPreKey(int id) throws InvalidKeyIdException {byte[] bytes=record("signal_signed_prekeys",id);if(bytes==null)throw new InvalidKeyIdException("signed_prekey_missing");try{return new SignedPreKeyRecord(bytes);}catch(Exception e){throw new InvalidKeyIdException(e);}}
+    @Override public SignedPreKeyRecord loadSignedPreKey(int id) throws InvalidKeyIdException {byte[] bytes=record("signal_signed_prekeys",id);if(bytes==null)throw new InvalidKeyIdException("signed_prekey_missing");try{return new SignedPreKeyRecord(bytes);}catch(Exception e){throw new InvalidKeyIdException(e);}finally{Crypto.wipe(bytes);}}
     @Override public List<SignedPreKeyRecord> loadSignedPreKeys(){List<SignedPreKeyRecord> out=new ArrayList<>();try(Cursor cursor=vault.query("SELECT record FROM signal_signed_prekeys")){while(cursor.moveToNext())out.add(new SignedPreKeyRecord(cursor.getBlob(0)));}catch(Exception e){throw corrupt(e);}return out;}
     @Override public void storeSignedPreKey(int id,SignedPreKeyRecord record){saveRecord("signal_signed_prekeys",id,record.serialize());}
     @Override public boolean containsSignedPreKey(int id){return record("signal_signed_prekeys",id)!=null;}
     @Override public void removeSignedPreKey(int id){exec("DELETE FROM signal_signed_prekeys WHERE prekey_id=?",id);}
-    @Override public KyberPreKeyRecord loadKyberPreKey(int id) throws InvalidKeyIdException {byte[] bytes=record("signal_kyber_prekeys",id);if(bytes==null)throw new InvalidKeyIdException("kyber_prekey_missing");try{return new KyberPreKeyRecord(bytes);}catch(Exception e){throw new InvalidKeyIdException(e);}}
+    @Override public KyberPreKeyRecord loadKyberPreKey(int id) throws InvalidKeyIdException {byte[] bytes=record("signal_kyber_prekeys",id);if(bytes==null)throw new InvalidKeyIdException("kyber_prekey_missing");try{return new KyberPreKeyRecord(bytes);}catch(Exception e){throw new InvalidKeyIdException(e);}finally{Crypto.wipe(bytes);}}
     @Override public List<KyberPreKeyRecord> loadKyberPreKeys(){List<KyberPreKeyRecord> out=new ArrayList<>();try(Cursor cursor=vault.query("SELECT record FROM signal_kyber_prekeys")){while(cursor.moveToNext())out.add(new KyberPreKeyRecord(cursor.getBlob(0)));}catch(Exception e){throw corrupt(e);}return out;}
     @Override public void storeKyberPreKey(int id,KyberPreKeyRecord record){saveRecord("signal_kyber_prekeys",id,record.serialize());}
     @Override public boolean containsKyberPreKey(int id){return record("signal_kyber_prekeys",id)!=null;}
     @Override public void markKyberPreKeyUsed(int id,int signedId,ECPublicKey base) throws ReusedBaseKeyException {
-        if(id>=2){exec("DELETE FROM signal_kyber_prekeys WHERE prekey_id=?",id);return;}
+        if(id>=2&&id<PrekeyRotation.FIRST_ROTATED_ID){exec("DELETE FROM signal_kyber_prekeys WHERE prekey_id=?",id);return;}
         try{exec("INSERT INTO signal_kyber_used(prekey_id,signed_prekey_id,base_key) VALUES(?,?,?)",id,signedId,base.serialize());}
         catch(android.database.SQLException duplicate){throw new ReusedBaseKeyException("kyber_base_key_reused");}
     }

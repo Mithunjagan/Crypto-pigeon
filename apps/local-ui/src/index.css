@@ -235,7 +235,6 @@ code,
   color: var(--text);
   font-size: 17px; /* >=16px stops mobile browsers from zooming on focus */
   font-weight: 400;
-  transition: border-color 0.15s;
 }
 .glass-input {
   padding: 12px 14px;

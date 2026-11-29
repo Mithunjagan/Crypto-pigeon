@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {useTapGesture,readSovereignFile,base64Bytes} from './SovereignStorage';
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
+import { androidWebView, quickTransition, CosmicHorizon, SPRING_GENTLE, TactileButton } from "./motion/primitives";
 import {
   Shield,
   ShieldCheck,
@@ -53,22 +54,49 @@ export function FragmentShield({
   unlocked = false,
   onPickShard7,
   shard7Loaded = false,
+  onPickStorage,
 }: {
   status: any;
   unlocked?: boolean;
   onPickShard7?:()=>void;
   shard7Loaded?:boolean;
+  onPickStorage?:()=>void;
 }) {
   const pickSeventh=useTapGesture(5,2500,()=>onPickShard7?.());
+  const reduced = useReducedMotion();
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState<number | null>(null);
   const ready = !!status?.isReconstructable;
   const present = locations.filter((l) => status?.locations?.[l]).length;
   return (
     <section
-      className={`fragment-shield ${ready ? "quorum-ready" : ""}`}
+      className={`fragment-shield ${ready ? "quorum-ready" : ""} ${onPickStorage ? "orbital-shield" : ""}`}
       aria-label="Vault protection"
     >
+      {onPickStorage && (
+        <div className="orbital-emblem">
+          <svg viewBox="0 0 180 180" aria-hidden="true">
+            <circle className="orbital-guide" cx="90" cy="90" r="85" />
+            {locations.map((location, index) => {
+              const lit = Boolean(status?.locations?.[location] || (index === 6 && shard7Loaded));
+              return (
+                <motion.circle key={location} className={`fragment ${lit ? "fragment-lit" : ""}`}
+                  cx="90" cy="90" r="76" fill="none" pathLength="700" strokeDasharray="86 614"
+                  transform={`rotate(${25 + index * (360 / 7)} 90 90)`}
+                  initial={false} animate={{ opacity: lit ? 1 : .38 }}
+                  transition={reduced ? { duration: 0 } : androidWebView ? quickTransition : { ...SPRING_GENTLE, delay: lit ? index * .035 : 0 }} />
+              );
+            })}
+          </svg>
+          <div className="orbital-brand"><Brand compact onClick={onPickStorage} /></div>
+          {onPickShard7 && (
+            <TactileButton type="button" className="segment-hit-zone orbital-segment"
+              aria-label="Segment 07" onClick={pickSeventh}>
+              <span aria-hidden="true">07</span>
+            </TactileButton>
+          )}
+        </div>
+      )}
       <button
         type="button"
         className="core-summary"
@@ -91,13 +119,13 @@ export function FragmentShield({
               ? "All seven protected fragments are in place."
               : unlocked
                 ? "Sync your encrypted backup to restore them."
-                : status?.externalShard7 ? "Your secrets and external segment file open this vault offline." : "Existing vault: unlock once to save your external segment file."}
+                : status?.deviceSealed ? "Your passphrase opens this vault on this device." : status?.externalShard7 ? "Your secrets and external segment file open this vault offline." : "Existing vault: unlock once to save your external segment file."}
           </small>
         </span>
         <span className="core-count mono">{present}/7</span>
         <ChevronDown size={16} className="core-chevron" />
       </button>
-      <div className="core-bar">
+      {!onPickStorage && <div className="core-bar">
         {names.map((name, i) => {
           const here = !!status?.locations?.[locations[i]];
           return (
@@ -107,16 +135,15 @@ export function FragmentShield({
             >{i===6&&onPickShard7&&<button type="button" className="segment-hit-zone" aria-label="Segment 07" onClick={pickSeventh}/>}</span>
           );
         })}
-      </div>
+      </div>}
       {onPickShard7&&<p className="segment-file-state mono" role="status">{shard7Loaded?'07 LOADED · ready to unlock':'07 LOCKED / EXTERNAL'}</p>}
       <AnimatePresence initial={false}>
         {open && (
           <motion.div
             className="core-details"
-            initial={{ height: 0, opacity: 0 }}
-            animate={{ height: "auto", opacity: 1 }}
-            exit={{ height: 0, opacity: 0 }}
-            transition={{ duration: 0.2 }}
+            initial={{ opacity: 0, y: -5 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -5 }}
           >
             <p>
               Your vault key is split into seven encrypted fragments kept in
@@ -194,6 +221,7 @@ export function VaultGate({
     confirm: string,
     username?: string,
     shard7Payload?:string,
+    externalRecovery?:boolean,
   ) => Promise<void>;
 }) {
   const shardPicker=useRef<HTMLInputElement>(null),storagePicker=useRef<HTMLInputElement>(null),shardBytes=useRef<Uint8Array|null>(null);
@@ -208,6 +236,9 @@ export function VaultGate({
     [password, setPassword] = useState(""),
     [confirm, setConfirm] = useState("");
   const [username, setUsername] = useState("");
+  const [externalRecovery, setExternalRecovery] = useState(false);
+  const showRecoveryPicker = mode === "open" && (storageSelected || !status?.deviceSealed);
+  const [passwordVisible, setPasswordVisible] = useState(false);
   const [visible, setVisible] = useState(false),
     [transfer, setTransfer] = useState(false);
   const [relay, setRelay] = useState(relayUrl),
@@ -234,6 +265,7 @@ export function VaultGate({
       confirm,
       mode === "create" ? username : undefined,
       shardBytes.current?base64Bytes(shardBytes.current):undefined,
+      externalRecovery,
     );
     setPassword("");
     setConfirm("");
@@ -248,10 +280,11 @@ export function VaultGate({
   }[mode as "open" | "create" | "restore"];
   return (
     <main className="vault-gate">
+      <CosmicHorizon dome mood={busy ? "connecting" : restoreRequired ? "warning" : "locked"} />
       <header className="gate-topbar">
         <Brand onClick={pickStorage}/>
         <input ref={storagePicker} type="file" accept=".cpvault" className="visually-hidden" tabIndex={-1} aria-label="Select app storage file" onChange={e=>{const file=e.currentTarget.files?.[0];e.currentTarget.value='';if(file)void selectStorage(file).then(()=>{shardBytes.current?.fill(0);shardBytes.current=null;setShardLoaded(false);setMode('open');}).catch(error=>onError(error.message));}}/>
-        <input ref={shardPicker} type="file" className="visually-hidden" tabIndex={-1} aria-label="Select segment 07 file" onChange={async e=>{const file=e.currentTarget.files?.[0];e.currentTarget.value='';if(!file)return;try{const bytes=await readSovereignFile(file,'shard7');shardBytes.current?.fill(0);shardBytes.current=bytes;setShardLoaded(true);}catch(error:any){onError(error.message);}}}/>
+        <input ref={shardPicker} type="file" accept=".cp7" className="visually-hidden" tabIndex={-1} aria-label="Select segment 07 file" onChange={async e=>{const file=e.currentTarget.files?.[0];e.currentTarget.value='';if(!file)return;try{const bytes=await readSovereignFile(file,'shard7');shardBytes.current?.fill(0);shardBytes.current=bytes;setShardLoaded(true);}catch(error:any){onError(error.message);}}}/>
         <button
           type="button"
           className="network-chip"
@@ -269,6 +302,12 @@ export function VaultGate({
           animate={{ opacity: 1, y: 0 }}
           transition={spring}
         >
+          <FragmentShield
+            status={status}
+            onPickStorage={pickStorage}
+            onPickShard7={showRecoveryPicker&&!pendingCreation?()=>shardPicker.current?.click():undefined}
+            shard7Loaded={shardLoaded}
+          />
           <div className="gate-heading">
             <h2>{copy[0]}</h2>
             <p>{copy[1]}</p>
@@ -281,11 +320,11 @@ export function VaultGate({
                 aria-selected={mode === v}
                 disabled={busy}
                 key={v}
-                onClick={() => {setMode(v);setPassword('');setConfirm('');shardBytes.current?.fill(0);shardBytes.current=null;setShardLoaded(false);}}
+                onClick={() => {setMode(v);setPassword('');setConfirm('');setPasswordVisible(false);shardBytes.current?.fill(0);shardBytes.current=null;setShardLoaded(false);}}
               >
                 {mode === v && (
                   <motion.span
-                    layoutId="vault-mode"
+                    layoutId={androidWebView ? undefined : "vault-mode"}
                     className="tab-indicator"
                     transition={spring}
                   />
@@ -294,10 +333,25 @@ export function VaultGate({
               </button>
             ))}
           </div>
+          {!pendingCreation&&<div className="route-options">
+            {showRecoveryPicker&&<button type="button" className="btn-secondary" disabled={busy} onClick={()=>shardPicker.current?.click()}>Load segment-07.cp7</button>}
+            <button type="button" className="btn-secondary" disabled={busy} onClick={()=>storagePicker.current?.click()}>Switch .cpvault</button>
+          </div>}
+          {mode==='create'&&!pendingCreation&&<p className="field-help">{androidWebView && !externalRecovery
+              ? "Device-Sealed Standard Vault. Android Keystore protects the vault on this phone."
+              : "Choose a username and Vault ID, set a master passphrase, then save your separate recovery key."}</p>}
           {pendingCreation&&<div className="stack"><p>Your vault is ready to initialize. Save its separate seventh segment before continuing.</p><button type="button" className="btn-primary" disabled={busy} onClick={()=>void finishCreation()}>Choose 7th Segment File Location</button><p className="field-help">Choose your own folder and filename. You will need this file for every cold unlock.</p></div>}
           {storageSelected&&!pendingCreation&&<p className="field-help" role="status">Storage file selected. Enter its vault credentials and load its seventh segment.</p>}
           <form onSubmit={onSubmit} className="vault-form" autoComplete="off" hidden={pendingCreation}>
-            {multipleVaults&&mode==='open'&&<p className="field-help">Enter the Vault ID and master passphrase for the vault you want to open, and load its seventh-segment file.</p>}
+            {multipleVaults&&mode==='open'&&<p className="field-help">{showRecoveryPicker
+              ? "Enter the Vault ID and master passphrase. Load the seventh segment if the vault uses an external recovery file."
+              : "Enter the Vault ID and master passphrase for the vault you want to open."}</p>}
+            {mode === "open" && !showRecoveryPicker && <details className="settings-subsection">
+              <summary>Open a vault with an external recovery file</summary>
+              <button type="button" className="btn-secondary" disabled={busy} onClick={() => shardPicker.current?.click()}>
+                {shardLoaded ? "Recovery segment loaded" : "Load segment-07.cp7"}
+              </button>
+            </details>}
             {mode === "create" && (
               <label className="field-label">
                 Username
@@ -356,7 +410,7 @@ export function VaultGate({
                   autoComplete="off"
                   autoCapitalize="none"
                   spellCheck={false}
-                  type="password"
+                  type={passwordVisible ? "text" : "password"}
                   required
                   minLength={12}
                   maxLength={1024}
@@ -365,6 +419,15 @@ export function VaultGate({
                   placeholder="Known only to you"
                   disabled={busy}
                 />
+                <TactileButton
+                  type="button"
+                  className="icon-button"
+                  aria-label={passwordVisible ? "Hide passphrase" : "Show passphrase"}
+                  aria-pressed={passwordVisible}
+                  onClick={() => setPasswordVisible(!passwordVisible)}
+                >
+                  {passwordVisible ? <EyeOff size={18} /> : <Eye size={18} />}
+                </TactileButton>
               </span>
             </label>
             <motion.div
@@ -372,7 +435,7 @@ export function VaultGate({
               key={mode}
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
-              transition={{ duration: 0.15 }}
+              transition={androidWebView ? quickTransition : { duration: 0.15 }}
             >
               {mode === "create" ? (
                 <>
@@ -441,9 +504,11 @@ export function VaultGate({
                 Restore from your encrypted backup to get access back.
               </p>
             )}
-            <motion.button
-              whileTap={{ scale: 0.98 }}
-              transition={spring}
+            {androidWebView && mode === "create" && <label className="transfer-check">
+              <input type="checkbox" checked={externalRecovery} disabled={busy} onChange={e => setExternalRecovery(e.currentTarget.checked)} />
+              <span>Advanced: External recovery file</span>
+            </label>}
+            <TactileButton
               disabled={busy || (mode === "restore" && !transfer)}
               className="btn-primary gate-submit"
             >
@@ -465,7 +530,7 @@ export function VaultGate({
               ) : (
                 <ArrowRight size={18} />
               )}
-            </motion.button>
+            </TactileButton>
             {busy && (
               <p className="busy-hint" role="status">
                 {mode === "restore"
@@ -474,7 +539,16 @@ export function VaultGate({
               </p>
             )}
           </form>
-          <FragmentShield status={status} onPickShard7={mode==='open'&&!pendingCreation?()=>shardPicker.current?.click():undefined} shard7Loaded={shardLoaded}/>
+          {!pendingCreation && (
+            <div className="vault-file-actions">
+              {showRecoveryPicker && (
+                <TactileButton type="button" className="btn-secondary" disabled={busy}
+                  onClick={() => shardPicker.current?.click()}>Load Segment 07</TactileButton>
+              )}
+              <TactileButton type="button" className="btn-secondary" disabled={busy}
+                onClick={() => storagePicker.current?.click()}>Switch .cpvault</TactileButton>
+            </div>
+          )}
         </motion.section>
       </div>
       <footer className="gate-footer">

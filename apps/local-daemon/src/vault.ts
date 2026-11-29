@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import { exec } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, open, readFile, rename, writeFile } from 'node:fs/promises';
+import { initializeTorSchema } from './tor-transport.js';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import Database, { setLogger } from '@signalapp/sqlcipher';
@@ -190,6 +191,7 @@ export class Vault {
     this.attachmentMetaKey = deriveSubkey(vmk, hkdfSalt, 'attachment-meta-v1');
     this.localTokenKey = deriveSubkey(vmk, hkdfSalt, 'local-token-v1');
 
+    const existing=existsSync(this.databasePath);
     const db = new Database(this.databasePath, { cacheStatements: true });
     
     // PRAGMA key authentication
@@ -213,11 +215,30 @@ export class Vault {
     }
 
     this.db = db;
-    this.initializeSchema();
-    const controlColumns=db.prepare('PRAGMA table_info(control_outbox)').all<{name:string}>();
-    if(!controlColumns.some(c=>c.name==='expires_at'))db.exec('ALTER TABLE control_outbox ADD COLUMN expires_at INTEGER');
-    const columns=db.prepare('PRAGMA table_info(contacts)').all<{name:string}>();
-    if(!columns.some(c=>c.name==='public_uid'))db.exec('ALTER TABLE contacts ADD COLUMN public_uid TEXT');
+    try{
+      const check=db.prepare('PRAGMA quick_check').all<{quick_check:string}>();
+      if(check.length!==1||check[0].quick_check!=='ok')throw new Error('VAULT_DATABASE_CHECK_FAILED');
+      if(db.prepare('PRAGMA journal_mode=WAL').get<{journal_mode:string}>()?.journal_mode!=='wal')throw new Error('VAULT_WAL_UNAVAILABLE');
+      db.exec('PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON');
+      const backup=this.databasePath+'.pre-onion-nonces';
+      if(existing&&!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tor_request_nonces'").get()&&!existsSync(backup)){
+        const checkpoint=db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get<{busy:number}>();
+        if(!checkpoint||checkpoint.busy!==0)throw new Error('VAULT_CHECKPOINT_BUSY');
+        const staged=backup+'.tmp';
+        await copyFile(this.databasePath,staged);
+        const file=await open(staged,'r+');
+        try{await file.sync();}finally{await file.close();}
+        await rename(staged,backup);
+      }
+      db.transaction(()=>{
+        this.initializeSchema();
+        const controlColumns=db.prepare('PRAGMA table_info(control_outbox)').all<{name:string}>();
+        if(!controlColumns.some(c=>c.name==='expires_at'))db.exec('ALTER TABLE control_outbox ADD COLUMN expires_at INTEGER');
+        const columns=db.prepare('PRAGMA table_info(contacts)').all<{name:string}>();
+        if(!columns.some(c=>c.name==='public_uid'))db.exec('ALTER TABLE contacts ADD COLUMN public_uid TEXT');
+        initializeTorSchema(db);
+      })();
+    }catch(error){this.lock();throw error;}
   }
 
   private initializeSchema() {
@@ -227,10 +248,12 @@ export class Vault {
       CREATE TABLE IF NOT EXISTS peer_profiles(contact_id TEXT PRIMARY KEY,display_name TEXT NOT NULL,status_line TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS message_links(message_id TEXT PRIMARY KEY REFERENCES messages(message_id) ON DELETE CASCADE,remote_id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS control_outbox(envelope_id TEXT PRIMARY KEY,contact_id TEXT NOT NULL,mailbox_id TEXT NOT NULL,ciphertext TEXT NOT NULL,created_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS message_privacy(kind TEXT PRIMARY KEY CHECK(kind IN ('typing','read_receipt')));
       CREATE TABLE IF NOT EXISTS session_pin(singleton INTEGER PRIMARY KEY CHECK(singleton=1),salt BLOB NOT NULL,digest BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS access_claim(singleton INTEGER PRIMARY KEY CHECK(singleton=1),request_id TEXT NOT NULL,username TEXT NOT NULL,token TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS vault_instance (singleton INTEGER PRIMARY KEY CHECK(singleton=1), token TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS account_public (singleton INTEGER PRIMARY KEY CHECK(singleton=1), public_uid TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS contact_revocations(contact_id TEXT PRIMARY KEY,device_id TEXT NOT NULL UNIQUE,blocked INTEGER NOT NULL CHECK(blocked IN (0,1)));
       CREATE TABLE IF NOT EXISTS contacts (
         contact_id TEXT PRIMARY KEY, 
         username TEXT NOT NULL,

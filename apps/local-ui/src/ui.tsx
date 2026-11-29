@@ -1,32 +1,30 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import {useBackAction} from './useBackNavigation';
+import { androidWebView, quickTransition, DraggableSheet, SPRING_SNAPPY, TactileButton } from "./motion/primitives";
 import { X, Shield, Pause, Play } from "lucide-react";
+import pigeonLogo from "./assets/pigeon-logo.png";
 
-export const spring = { type: "spring" as const, stiffness: 500, damping: 42, mass: 0.7 };
-export const pageTransition={type:'tween' as const,duration:0.22,ease:[0.22,1,0.36,1] as [number,number,number,number]};
-export const fadeTransition={type:'tween' as const,duration:0.16};
+export const spring = SPRING_SNAPPY;
+export const pageTransition=androidWebView?quickTransition:{type:'tween' as const,duration:0.22,ease:[0.22,1,0.36,1] as [number,number,number,number]};
+export const fadeTransition=androidWebView?quickTransition:{type:'tween' as const,duration:0.16};
 
 export function Brand({ compact = false, onClick }: { compact?: boolean; onClick?:()=>void }) {
-  return (
-    <div className="brand" onClick={onClick}>
+  const marks = (
+    <>
       <span className="brand-symbol" aria-hidden="true">
-        <svg viewBox="0 0 108 108" fill="none" focusable="false">
-          <g transform="translate(10.14 11.7) scale(.78)">
-            <path fill="#F4F8FF" d="M20 67 C32 65 41 57 46 47 C38 34 39 20 47 12 C51 29 61 38 67 44 C70 38 74 35 79 36 C85 37 88 43 86 49 L94 53 L85 56 C79 71 66 80 49 80 L29 90 L34 75 L17 80 Z"/>
-            <path fill="#69CFFF" d="M46 47 C38 34 39 20 47 12 C51 29 61 38 67 44 C60 45 52 47 46 47 Z"/>
-            <path fill="#101C32" d="M43 68 C49 58 56 52 66 49 C60 59 55 66 47 71 Z"/>
-            <path fill="#101C32" d="M81.8 43 C81.8 44 81 44.8 80 44.8 C79 44.8 78.2 44 78.2 43 C78.2 42 79 41.2 80 41.2 C81 41.2 81.8 42 81.8 43 Z"/>
-          </g>
-        </svg>
+        <img src={pigeonLogo} alt="" draggable={false} />
       </span>
       {!compact && (
         <span>
           pigeon<span className="brand-period">.</span>
         </span>
       )}
-    </div>
+    </>
   );
+  return onClick
+    ? <TactileButton type="button" className="brand brand-trigger" aria-label="Crypto Pigeon emblem" onClick={onClick}>{marks}</TactileButton>
+    : <div className="brand">{marks}</div>;
 }
 
 export function Avatar({
@@ -70,7 +68,7 @@ export function Sheet({
     const before = document.activeElement as HTMLElement | null;
     const frame = requestAnimationFrame(() => {if(back.isTop())panel.current?.focus();});
     const key = (e: KeyboardEvent) => {
-      if(!back.isTop())return;
+      if(!back.isTop()&&!panel.current?.contains(document.activeElement))return;
       if (e.key === "Tab") {
         const nodes = Array.from(
           panel.current?.querySelectorAll<HTMLElement>(
@@ -119,21 +117,10 @@ export function Sheet({
           transition={reducedMotion?{duration:0}:fadeTransition}
           onClick={onClose}
         >
-          <motion.section
-            ref={panel}
-            tabIndex={-1}
-            role="dialog"
-            aria-modal="true"
-            aria-label={title}
-            className="glass-sheet"
-            initial={reducedMotion?false:{ y: mobile?'100%':16, opacity: mobile?1:0 }}
-            animate={{ y: 0, opacity: 1 }}
-            exit={{ y: reducedMotion?0:mobile?'100%':16, opacity: mobile?1:0 }}
-            transition={reducedMotion?{duration:0}:pageTransition}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="sheet-grip" />
-            <header className="sheet-header">
+          <DraggableSheet mobile={mobile} title={title} panelRef={panel} onClose={onClose}>
+            {(grab) => <>
+            <div className="sheet-grab" onPointerDown={grab}><div className="sheet-grip" /></div>
+            <header className="sheet-header" onPointerDown={grab}>
               <div>
                 {eyebrow && <span className="kicker">{eyebrow}</span>}
                 <h2>{title}</h2>
@@ -148,7 +135,8 @@ export function Sheet({
               </button>
             </header>
             <div className="sheet-content">{children}</div>
-          </motion.section>
+            </>}
+          </DraggableSheet>
         </motion.div>
       )}
     </AnimatePresence>

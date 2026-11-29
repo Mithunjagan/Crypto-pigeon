@@ -33,6 +33,9 @@ public final class NativeCryptoInstrumentation extends Instrumentation {
                 JSONArray navigation=new BackNavigationInstrumentation().run(this);for(int i=0;i<navigation.length();i++)results.put(navigation.get(i));
             }else if(phase.equals("multi-vault")){
                 JSONArray multiple=new MultiVaultInstrumentation().run(this);for(int i=0;i<multiple.length();i++)results.put(multiple.get(i));
+            }else if(phase.equals("direct-pin-lock")){
+                new DirectPinLockInstrumentation().run(target);
+                pass("Direct Tor delivery survives the PIN lock while local APIs stay locked and Full Vault Lock stops delivery");
             }else if(phase.equals("live-phones")){
                 JSONArray live=new LivePhonesInstrumentation().run(this,arguments);for(int i=0;i<live.length();i++)results.put(live.get(i));
             }else if(phase.equals("visual-demo")){

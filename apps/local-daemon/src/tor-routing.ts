@@ -1,3 +1,4 @@
+import { attachmentManifestSchema, decryptAttachmentChunk } from './attachments.js';
 import type { Database } from '@signalapp/sqlcipher';
 import { TorOnionTransport, type TorMode, initializeTorSchema,torErrorCode } from './tor-transport.js';
 
@@ -63,15 +64,42 @@ export class TorRouting {
       const peer=pending&&db.prepare('SELECT onion FROM peer_onions WHERE device_id=?').get<{onion:string}>([pending.device_id]);
       const transport=this.transport;
       if(peer&&transport?.status().serverless&&pending){
-        const job='blob:'+download[1];if(!this.jobs.has(job)){this.jobs.add(job);const manifest=JSON.parse(pending.manifest);
-          setTimeout(()=>{void (async()=>{try{for(let i=0;i<manifest.chunkCount;i++){
-            let response:Response|undefined;
-            try{response=await transport.request(peer.onion,`/p2p/v1/attachments/${manifest.blobId}/chunks/${i}`,'GET');}catch(error){this.lastTransferError=torErrorCode(error);}
-            if(!response?.ok&&this.mode==='HYBRID_TOR_RELAY'&&this.prepareRelayDownload){const prepared=await this.serialize(async()=>this.transport===transport&&!transport.isStopped()&&this.database()===db?this.prepareRelayDownload!(`/api/attachments/${manifest.blobId}/chunks/${i}`):undefined);if(prepared)response=await prepared();}
-            if(!response?.ok)throw new Error(response?'CHUNK_HTTP_'+response.status:this.lastTransferError||'CHUNK_UNAVAILABLE');
-            const part=await response.json() as any;if(part.nonce!==manifest.chunkNonces[i]||typeof part.ciphertext!=='string'||Buffer.from(part.ciphertext,'base64').length>65552)throw new Error('INVALID_CHUNK');
-            await this.serialize(async()=>{if(this.transport!==transport||transport.isStopped())throw new Error('VAULT_SESSION_CHANGED');this.database().prepare('INSERT OR REPLACE INTO tor_download_chunks VALUES(?,?,?,?)').run([manifest.blobId,i,part.nonce,part.ciphertext]);});
-          }this.lastTransferError='';}catch(error){this.lastTransferError=error instanceof Error&&/^[A-Z_0-9]{1,64}$/.test(error.message)?error.message:'TOR_CHUNK_PERSIST_FAILED';}finally{this.jobs.delete(job);}})();},0);
+        const job='blob:'+download[1];if(!this.jobs.has(job)){this.jobs.add(job);const manifest=attachmentManifestSchema.parse(JSON.parse(pending.manifest));
+          setTimeout(()=>{void (async()=>{try{
+            const cachedRows=await this.serialize(async()=>{if(this.transport!==transport||transport.isStopped())throw new Error('VAULT_SESSION_CHANGED');return this.database().prepare('SELECT chunk_index FROM tor_download_chunks WHERE blob_id=?').all<{chunk_index:number}>([manifest.blobId]);});
+            const have=new Set(cachedRows.map(r=>r.chunk_index));
+            const missing:number[]=[];for(let i=0;i<manifest.chunkCount;i++)if(!have.has(i))missing.push(i);
+            let cursor=0;
+            const fetchChunk=async(i:number)=>{
+              let lastErr:unknown;
+              for(let attempt=0;attempt<3;attempt++){
+                let response:Response|undefined;
+                try{response=await transport.request(peer.onion,`/p2p/v1/attachments/${manifest.blobId}/chunks/${i}`,'GET');}catch(error){this.lastTransferError=torErrorCode(error);lastErr=error;}
+                if(!response?.ok&&this.mode==='HYBRID_TOR_RELAY'&&this.prepareRelayDownload){const prepared=await this.serialize(async()=>this.transport===transport&&!transport.isStopped()&&this.database()===db?this.prepareRelayDownload!(`/api/attachments/${manifest.blobId}/chunks/${i}`):undefined);if(prepared)response=await prepared();}
+                if(response?.ok){
+                  const part=await response.json() as {nonce:string;ciphertext:string};
+                  const key=Buffer.from(manifest.attachmentKey,'base64');
+                  try{decryptAttachmentChunk(manifest,i,part,key).fill(0);}
+                  finally{key.fill(0);}
+                  await this.serialize(async()=>{if(this.transport!==transport||transport.isStopped())throw new Error('VAULT_SESSION_CHANGED');this.database().prepare('INSERT OR REPLACE INTO tor_download_chunks VALUES(?,?,?,?)').run([manifest.blobId,i,part.nonce,part.ciphertext]);});
+                  return;
+                }
+                if(response)lastErr=new Error('CHUNK_HTTP_'+response.status);
+                if(attempt<2)await new Promise(r=>setTimeout(r,250*(attempt+1)));
+              }
+              throw lastErr instanceof Error?lastErr:new Error(this.lastTransferError||'CHUNK_UNAVAILABLE');
+            };
+            const workerCount=Math.min(3,missing.length);
+            let failed=false;
+            const workers=await Promise.allSettled(Array.from({length:workerCount},async()=>{
+              while(!failed&&cursor<missing.length){
+                try{await fetchChunk(missing[cursor++]);}
+                catch(error){failed=true;throw error;}
+              }
+            }));
+            for(const result of workers)if(result.status==='rejected')throw result.reason;
+            this.lastTransferError='';
+          }catch(error){this.lastTransferError=error instanceof Error&&/^[A-Z_0-9]{1,64}$/.test(error.message)?error.message:'TOR_CHUNK_PERSIST_FAILED';}finally{this.jobs.delete(job);}})();},0);
         }return new Response(null,{status:503});
       }
       if(this.mode==='HYBRID_TOR_RELAY')return;throw new Error('PEER_ONION_MISSING');

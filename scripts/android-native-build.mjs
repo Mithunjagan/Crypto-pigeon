@@ -6,7 +6,7 @@ process.env.ANDROID_HOME??=process.env.ANDROID_SDK_ROOT??(existsSync(resolve(roo
 const localJdk=resolve(process.env.LOCALAPPDATA??'', 'CryptoPigeon/android-tools/jdk-17.0.20.1+1');
 if(!process.env.JAVA_HOME&&existsSync(resolve(localJdk,'bin/java.exe')))process.env.JAVA_HOME=localJdk;
 if(!process.env.GRADLE_USER_HOME&&existsSync(resolve(root,'artifacts/android-gradle-cache')))process.env.GRADLE_USER_HOME=resolve(root,'artifacts/android-gradle-cache');
-const assets=spawnSync(process.execPath,[resolve(root,'scripts/android-build.mjs'),'--assets-only'],{cwd:root,stdio:'inherit'});if(assets.status!==0)throw new Error('UI asset bundling failed');
+const assets=spawnSync(process.execPath,[resolve(root,'scripts/android-build.mjs'),'--native-assets-only'],{cwd:root,stdio:'inherit'});if(assets.status!==0)throw new Error('UI asset bundling failed');
 const sdk=process.env.ANDROID_HOME??process.env.ANDROID_SDK_ROOT;
 if(!sdk||!existsSync(resolve(sdk,'platforms/android-36/android.jar')))throw new Error('Native Android build requires Android SDK platform 36.');
 const out=resolve(root,'artifacts/native-android');mkdirSync(out,{recursive:true});

@@ -36,7 +36,7 @@ public final class NativeVault implements AutoCloseable {
         if(configFile().isFile()){
             config=NativeIo.json(configFile(),16384);
             if(config.optBoolean("creationPending",false)&&!pendingCreation){config=null;return;}
-            // Migrate the old sealed Shard 7 cache away. Cold unlock always downloads it.
+            // The obsolete relay cache is independent of the new hardware-sealed local segment.
             if(config.has("fragment7Shard")){config.remove("fragment7Shard");saveConfig();}
             if(config.getInt("secureVersion")!=3||Crypto.unb64(config.getString("vmkNonce")).length!=12||Crypto.unb64(config.getString("hkdfSalt")).length!=16||config.getJSONArray("hashes").length()!=7)throw new IOException("invalid_vault_config");
             for(int i=0;i<7;i++)if(!config.getJSONArray("hashes").getString(i).matches("[a-f0-9]{64}"))throw new IOException("invalid_vault_config");
@@ -51,12 +51,15 @@ public final class NativeVault implements AutoCloseable {
     public synchronized File attachmentPath(String id) throws Exception {if(!id.matches("[a-f0-9]{32}"))throw new IllegalArgumentException("invalid_attachment_id");return file("attachments/"+id);}
     public synchronized JSONObject status(boolean browserPresent) throws Exception {
         if(fragments==null)return new JSONObject().put("totalShares",7).put("sharesPresent",0).put("locations",new JSONObject()).put("isReconstructable",false).put("hardwareBacked",false);
-        return fragments.status(browserPresent,relayPresent,config!=null).put("externalShard7","external".equals(config.optString("shard7Mode")));
+        return fragments.status(browserPresent,relayPresent,config!=null).put("externalShard7","external".equals(config.optString("shard7Mode"))).put("deviceSealed",deviceSealed());
     }
     private static void credentials(String id,char[] password,boolean creating){
         if(id==null||id.length()<8||id.length()>256||password==null||password.length<12||password.length>1024)throw new IllegalArgumentException("INVALID_VAULT_CREDENTIALS");
-        if(creating){String value=new String(password);if(!value.matches("(?s).*[A-Z].*")||!value.matches("(?s).*[a-z].*")||!value.matches("(?s).*[0-9].*"))throw new IllegalArgumentException("Password should contain uppercase, lowercase, and numbers.");
-            if(Arrays.asList("password","password123","123456789","12345678","qwertyuiop","adminadmin","letmein123","iloveyou","p@ssword","changeit").contains(value.toLowerCase(Locale.ROOT)))throw new IllegalArgumentException("Password is too common/weak.");}
+        if(creating){
+            boolean upper=false,lower=false,digit=false;
+            for(char c:password){upper|=c>='A'&&c<='Z';lower|=c>='a'&&c<='z';digit|=c>='0'&&c<='9';}
+            if(!upper||!lower||!digit)throw new IllegalArgumentException("Password should contain uppercase, lowercase, and numbers.");
+        }
     }
     private JSONObject download(Crypto.VaultKeys candidate) throws Exception {
         String lookup=Crypto.hex(candidate.lookup);JSONObject remote=relay.getBackup(lookup);if(remote==null)return null;
@@ -76,7 +79,7 @@ public final class NativeVault implements AutoCloseable {
             JSONObject split=fragments.scatter(wrapped.ciphertext,derived,externalSeventh);
             config=new JSONObject().put("version",2).put("secureVersion",3).put("nativeFormat",1).put("vmkVersion",1).put("wrappedVmk","")
                 .put("vmkNonce",Crypto.b64(wrapped.nonce)).put("hkdfSalt",salt).put("createdAt",Instant.now().toString()).put("backupVersion",0)
-                .put("deviceKeyAlias",alias).put("hashes",split.getJSONArray("hashes")).put("vaultDirty",true);
+                .put("vaultKdf",Crypto.VaultKdf.DEFAULT.metadata()).put("deviceKeyAlias",alias).put("hashes",split.getJSONArray("hashes")).put("vaultDirty",true);
             Crypto.wipe(remoteFragment7);remoteFragment7=Crypto.utf8(split.getString("fragment7Shard"));
             keys=derived;vmk=master.clone();clientPresent=true;openDatabase();return split.getString("clientShard");
         }finally{Crypto.wipe(wrapped.ciphertext);}
@@ -108,28 +111,71 @@ public final class NativeVault implements AutoCloseable {
     }
     public synchronized void open(String vaultId,char[] password,String browser,byte[] capsule) throws Exception {
         if(!isLocked())throw new IllegalStateException("vault_already_unlocked");if(!exists())throw new IllegalStateException("vault_not_configured");credentials(vaultId,password,false);
-        Crypto.VaultKeys derived=Crypto.deriveVaultKeys(vaultId,password);byte[] wrapped=null,master=null;
+        boolean external="external".equals(config.optString("shard7Mode"));
+        VaultShareAccess.requireSegment(external,capsule);
+        Crypto.VaultKeys derived=Crypto.deriveVaultKeys(vaultId,password,Crypto.VaultKdf.read(config));byte[] wrapped=null,master=null;
         try{
-            if("external".equals(config.optString("shard7Mode"))){
-                if(capsule==null)throw new IOException("SHARD7_FILE_REQUIRED");
-                byte[] share=SovereignFiles.seventh(capsule,derived),sealed=SovereignFiles.envelope(capsule,SovereignFiles.SHARD_HEADER,2048);
+            if(external){
+                byte[] share=null,sealed=null;
                 try{
+                    share=SovereignFiles.seventh(capsule,derived);
+                    sealed=SovereignFiles.envelope(capsule,SovereignFiles.SHARD_HEADER,2048);
                     if(!Crypto.hex(Crypto.sha256(share)).equals(config.getJSONArray("hashes").getString(6)))throw new IOException("SHARD7_FILE_MISMATCH");
                     wrapped=fragments.collect(browser,new String(sealed,StandardCharsets.UTF_8),derived,config.getJSONArray("hashes"));
                     master=Crypto.unseal(wrapped,derived.kek,"vmk-wrap-v1",Crypto.unb64(config.getString("vmkNonce")));
-                    keys=derived;vmk=master.clone();openDatabase();remoteFragment7=sealed.clone();clientPresent=true;relayPresent=true;return;
+                    if(master.length!=32)throw new IOException("invalid_snapshot_key");
+                    keys=derived;vmk=master.clone();openDatabase();mirrorVerifiedBrowserShare(browser);remoteFragment7=sealed.clone();clientPresent=true;relayPresent=true;return;
                 }finally{Crypto.wipe(share,sealed);}
             }
+            if(deviceSealed()){openDeviceSealed(derived);return;}
             JSONObject remote;
             try{remote=download(derived);}catch(IOException invalid){if("INVALID_BACKUP_SIGNATURE".equals(invalid.getMessage())||"INVALID_BACKUP_ENVELOPE".equals(invalid.getMessage()))throw new IOException("HORCRUX_INCOMPLETE_RESTORE_REQUIRED");throw invalid;}
             if(remote==null)throw new IOException("BACKUP_NOT_FOUND_OR_INVALID_CREDENTIALS");
             String seventh=new String(Crypto.unb64(remote.getString("fragment7Shard")),StandardCharsets.UTF_8);
             wrapped=fragments.collect(browser,seventh,derived,config.getJSONArray("hashes"));
             master=Crypto.unseal(wrapped,derived.kek,"vmk-wrap-v1",Crypto.unb64(config.getString("vmkNonce")));
-            if(master.length!=32)throw new IOException("invalid_snapshot_key");keys=derived;vmk=master.clone();openDatabase();
+            if(master.length!=32)throw new IOException("invalid_snapshot_key");keys=derived;vmk=master.clone();openDatabase();mirrorVerifiedBrowserShare(browser);
             Crypto.wipe(remoteFragment7);remoteFragment7=Crypto.utf8(seventh);lastBackedUpChanges=-1;
             config.put("backupVersion",remote.getLong("version"));saveConfig();clientPresent=true;relayPresent=true;
         }catch(Exception failure){close();derived.close();throw failure;}finally{Crypto.wipe(wrapped,master);}
+    }
+    private void openDeviceSealed(Crypto.VaultKeys derived) throws Exception {
+        byte[] seventh=null,clearShare=null,wrapped=null,master=null;
+        try{
+            seventh=fragments.openLocalSeventh();
+            String segment=new String(seventh,StandardCharsets.UTF_8);
+            Crypto.Sealed sealed=NativeIo.sealed(new JSONObject(segment));
+            // Check the passphrase before opening any fragment database with its derived key.
+            clearShare=Crypto.unseal(sealed.ciphertext,derived.backup,"cp-shard7-v1",sealed.nonce);
+            if(!MessageDigest.isEqual(Crypto.sha256(clearShare),Crypto.unhex(config.getJSONArray("hashes").getString(6))))
+                throw new IOException("HORCRUX_INCOMPLETE_RESTORE_REQUIRED");
+            wrapped=fragments.collect(null,segment,derived,config.getJSONArray("hashes"));
+            master=Crypto.unseal(wrapped,derived.kek,"vmk-wrap-v1",Crypto.unb64(config.getString("vmkNonce")));
+            if(master.length!=32)throw new IOException("invalid_snapshot_key");
+            keys=derived;vmk=master.clone();openDatabase();
+            remoteFragment7=seventh;seventh=null;clientPresent=true;relayPresent=true;
+        }finally{Crypto.wipe(seventh,clearShare,wrapped,master);}
+    }
+
+    private void configureDeviceSealed() throws Exception {
+        fragments.sealLocalSeventh(requireRemoteFragment());
+        config.put("shard7Mode","device-sealed").put("cloudBackupEnabled",false);
+        saveConfig();
+    }
+
+    private void commitDeviceSealed(NativeVault staged,String operation,Crypto.VaultKeys derived) throws Exception {
+        Crypto.VaultKeys retained=new Crypto.VaultKeys(derived);
+        try{
+            staged.close();close();commit(staged.root,operation);initialize();
+            openDeviceSealed(retained);
+        }catch(Exception failure){
+            close();retained.close();throw failure;
+        }
+    }
+
+    private void mirrorVerifiedBrowserShare(String browser) {
+        try{fragments.migrateBrowserShare(browser);}
+        catch(Exception unavailable){android.util.Log.w("CryptoPigeonVault","browser_share_mirror_unavailable");}
     }
     private JSONObject prepareBackup(boolean claim) throws Exception {
         NativeDatabase active=database();if(keys==null||vmk==null)throw new IllegalStateException("vault_locked");
@@ -147,13 +193,20 @@ public final class NativeVault implements AutoCloseable {
                     String hash=Crypto.hex(Crypto.sha256(Crypto.utf8(instance)));
                     body.put("deviceId",store.deviceId()).put("instanceHash",hash).put("deviceSignature",Crypto.b64(store.signDeviceMessage(Crypto.utf8("cp-vault-instance-v1:"+hash))));
                 }
-                body.put("signature",Crypto.b64(Crypto.edSign(keys.writer,VaultWire.signingPayload(body))));return body;
+                body.put("signature",signBackup(body));return body;
             }finally{Crypto.wipe(encrypted.ciphertext);}
         }finally{Crypto.wipe(compressed);}
     }
+    private String signBackup(JSONObject body) throws Exception {
+        byte[] bytes=VaultWire.signingPayload(body),signature=null;
+        try{signature=Crypto.edSign(keys.writer,bytes);return Crypto.b64(signature);}
+        finally{Crypto.wipe(bytes,signature);}
+    }
     static final class PreparedBackup {
-        final JSONObject body;final byte[] writer;final long generation,changes;
-        PreparedBackup(JSONObject body,byte[] writer,long generation,long changes){this.body=body;this.writer=writer;this.generation=generation;this.changes=changes;}
+        final JSONObject body;final String nextVersionSignature;final long generation,changes;
+        PreparedBackup(JSONObject body,String nextVersionSignature,long generation,long changes){
+            this.body=body;this.nextVersionSignature=nextVersionSignature;this.generation=generation;this.changes=changes;
+        }
     }
     private byte[] requireRemoteFragment(){if(remoteFragment7==null)throw new IllegalStateException("REMOTE_FRAGMENT_REQUIRED");return remoteFragment7;}
     private long databaseChanges(){return Long.parseLong(database().text("SELECT total_changes()"));}
@@ -169,16 +222,31 @@ public final class NativeVault implements AutoCloseable {
     }
     private PreparedBackup prepareUpload(boolean claim) throws Exception {
         JSONObject body=prepareBackup(claim);
-        PreparedBackup prepared=new PreparedBackup(body,keys.writer.clone(),dirtyGeneration,databaseChanges());pendingUploads.add(prepared);return prepared;
+        long version=body.getLong("version");String nextSignature=null;
+        // Full Lock can pre-sign while a background upload is settling its version.
+        if(!pendingUploads.isEmpty()){
+            if(pendingUploads.size()>1)throw new IOException("BACKUP_ALREADY_PENDING");
+            try{
+                body.put("version",version+1);
+                nextSignature=signBackup(body);
+            }finally{body.put("version",version);}
+        }
+        PreparedBackup prepared=new PreparedBackup(body,nextSignature,dirtyGeneration,databaseChanges());
+        pendingUploads.add(prepared);return prepared;
     }
     JSONObject uploadPreparedBackup(PreparedBackup prepared) throws Exception {
         if(prepared==null)return new JSONObject().put("ok",true).put("skipped",true);
         try { synchronized(uploadLock) {
             String digest=Crypto.hex(Crypto.sha256(Crypto.unb64(prepared.body.getString("ciphertext"))));
             synchronized(this) {
+                if(!pendingUploads.contains(prepared))throw new IOException("BACKUP_CANCELLED");
                 if(!prepared.body.optBoolean("claim")&&digest.equals(config.optString("lastUploadedBackupSha256"))){skipped();return new JSONObject().put("ok",true).put("skipped",true);}
-                prepared.body.put("version",config.getLong("backupVersion")+1);
-                prepared.body.put("signature",Crypto.b64(Crypto.edSign(prepared.writer,VaultWire.signingPayload(prepared.body))));
+                long version=config.getLong("backupVersion")+1;
+                long signedVersion=prepared.body.getLong("version");
+                if(version!=signedVersion){
+                    if(version!=signedVersion+1||prepared.nextVersionSignature==null)throw new IOException("BACKUP_VERSION_CHANGED");
+                    prepared.body.put("version",version).put("signature",prepared.nextVersionSignature);
+                }
             }
             relay.putBackup(prepared.body);
             synchronized(this){
@@ -190,7 +258,7 @@ public final class NativeVault implements AutoCloseable {
                 android.util.Log.i("CryptoPigeonPerf","backupSyncSkippedCount="+backupSyncSkippedCount+" backupSyncUploadedBytes="+backupSyncUploadedBytes);
             }
             return new JSONObject().put("ok",true).put("version",prepared.body.getLong("version"));
-        }} finally {synchronized(this){pendingUploads.remove(prepared);}Crypto.wipe(prepared.writer);}
+        }} finally {synchronized(this){pendingUploads.remove(prepared);}}
     }
     public JSONObject syncBackup() throws Exception {return syncBackup(false);}
     private JSONObject syncBackup(boolean claim) throws Exception {
@@ -198,7 +266,7 @@ public final class NativeVault implements AutoCloseable {
         PreparedBackup prepared;synchronized(this){prepared=prepareUpload(claim);}return uploadPreparedBackup(prepared);
     }
     synchronized void setRelay(VaultBackupRelay next){relay=next;}
-    synchronized void destroyRam(){for(PreparedBackup pending:pendingUploads)Crypto.wipe(pending.writer);pendingUploads.clear();close();}
+    synchronized void destroyRam(){pendingUploads.clear();close();}
     public JSONObject syncAndLock() throws Exception {return syncAndLock(null);}
     JSONObject syncAndLock(java.util.concurrent.CompletableFuture<Void> previous) throws Exception {
         PreparedBackup prepared=null;
@@ -211,14 +279,26 @@ public final class NativeVault implements AutoCloseable {
         if(prepared!=null)try{uploadPreparedBackup(prepared);synced=true;}catch(Exception unavailable){}
         return new JSONObject().put("ok",true).put("backupSynced",synced||!cloudBackupEnabled()).put("localStorageSaved",localSaved).put("localStorageError",localError==null?JSONObject.NULL:localError);
     }
+    synchronized boolean deviceSealed(){return config!=null&&"device-sealed".equals(config.optString("shard7Mode"));}
     synchronized boolean cloudBackupEnabled(){return config!=null&&config.optBoolean("cloudBackupEnabled",false);}
-    synchronized JSONObject storageStatus() throws Exception {return new JSONObject().put("cloudBackupEnabled",cloudBackupEnabled()).put("externalShard7","external".equals(config==null?null:config.optString("shard7Mode"))).put("storageBound",storageUri()!=null);}
+    synchronized JSONObject storageStatus() throws Exception {return new JSONObject().put("cloudBackupEnabled",cloudBackupEnabled()).put("externalShard7","external".equals(config==null?null:config.optString("shard7Mode"))).put("storageBound",storageUri()!=null).put("deviceSealed",deviceSealed());}
     synchronized void setCloudBackup(boolean enabled) throws Exception {database();config.put("cloudBackupEnabled",enabled);saveConfig();}
     private android.content.SharedPreferences storagePreferences(){return context.getSharedPreferences("storage-"+root.getName(),0);}
     private String storageUri(){return storagePreferences().getString("uri",null);}
     synchronized void bindStorage(android.net.Uri uri) throws Exception {database();if(!storagePreferences().edit().putString("uri",uri.toString()).commit())throw new IOException("LOCAL_SETTINGS_FAILED");}
     synchronized byte[] shard7File() throws Exception {database();return SovereignFiles.capsule(requireRemoteFragment());}
-    synchronized void confirmShard7Saved() throws Exception {database();config.put("shard7Mode","external").put("cloudBackupEnabled",false).put("creationPending",false);saveConfig();}
+    synchronized boolean verifyShard7(byte[] capsule) throws Exception {
+        database();
+        if(!deviceSealed()&&!"external".equals(config.optString("shard7Mode")))return false;
+        byte[] share=null,digest=null;
+        try{
+            share=SovereignFiles.seventh(capsule,keys);
+            digest=Crypto.sha256(share);
+            return MessageDigest.isEqual(digest,Crypto.unhex(config.getJSONArray("hashes").getString(6)));
+        }catch(Exception invalid){return false;}
+        finally{Crypto.wipe(share,digest);}
+    }
+    synchronized void confirmShard7Saved() throws Exception {database();if(deviceSealed())return;config.put("shard7Mode","external").put("cloudBackupEnabled",false).put("creationPending",false);saveConfig();}
     synchronized byte[] exportStorage() throws Exception {
         database().checkpoint();byte[] snapshot=SnapshotCodec.encode(database().file,file("attachments"),vmk,config.getString("hkdfSalt")),capsule=shard7File();
         try{return SovereignFiles.encode(snapshot,capsule,keys);}finally{Crypto.wipe(snapshot,capsule);}
@@ -228,6 +308,21 @@ public final class NativeVault implements AutoCloseable {
         try{writeStorage(uri,bytes);}finally{Crypto.wipe(bytes);}
     }
     private void writeStorage(String uri,byte[] bytes) throws Exception {try(java.io.OutputStream output=context.getContentResolver().openOutputStream(android.net.Uri.parse(uri),"wt")){if(output==null)throw new IOException("STORAGE_FILE_UNAVAILABLE");output.write(bytes);output.flush();}}
+    synchronized void createDeviceSealed(String id,char[] password) throws Exception {
+        if(exists())throw new IllegalStateException("vault_already_exists");credentials(id,password,true);
+        File stage=stage("create");NativeVault staged=new NativeVault(context,stage,relay);
+        Crypto.VaultKeys derived=Crypto.deriveVaultKeys(id,password);byte[] master=Crypto.random(32);
+        try{
+            staged.provision(master,derived,Crypto.b64(Crypto.random(16)));
+            staged.configureDeviceSealed();
+            commitDeviceSealed(staged,"create",derived);
+        }catch(Exception failure){
+            if(stage.exists()){
+                try{cleanup(staged);}catch(Exception cleanupFailure){failure.addSuppressed(cleanupFailure);}
+            }
+            throw failure;
+        }finally{Crypto.wipe(master);staged.close();derived.close();}
+    }
     public synchronized String createExternal(String id,char[] password) throws Exception {
         if(exists())throw new IllegalStateException("vault_already_exists");credentials(id,password,true);
         File stage=stage("create");NativeVault staged=new NativeVault(context,stage,relay);Crypto.VaultKeys derived=Crypto.deriveVaultKeys(id,password);byte[] master=Crypto.random(32),capsule=null;
@@ -235,10 +330,16 @@ public final class NativeVault implements AutoCloseable {
             String browser=staged.provision(master,derived,Crypto.b64(Crypto.random(16)));
             staged.config.put("shard7Mode","external").put("cloudBackupEnabled",false).put("creationPending",true);staged.saveConfig();capsule=staged.shard7File();
             staged.close();commit(stage,"create");initialize(true);open(id,password,browser,capsule);return browser;
-        }finally{Crypto.wipe(master,capsule);staged.close();derived.close();if(stage.exists())cleanup(staged);}
+        }catch(Exception failure){
+            if(stage.exists()){
+                try{cleanup(staged);}catch(Exception cleanupFailure){failure.addSuppressed(cleanupFailure);}
+            }
+            throw failure;
+        }finally{Crypto.wipe(master,capsule);staged.close();derived.close();}
     }
     public synchronized String importStorage(byte[] storage,String id,char[] password,byte[] capsule) throws Exception {
         if(!isLocked())throw new IOException("LOCK_BEFORE_STORAGE_SWITCH");credentials(id,password,false);
+        VaultShareAccess.requireSegment(true,capsule);
         Crypto.VaultKeys derived=Crypto.deriveVaultKeys(id,password);byte[] snapshot=null,seventh=null;File stage=stage("restore");NativeVault staged=new NativeVault(context,stage,relay);
         try{
             snapshot=SovereignFiles.decode(storage,capsule,derived);seventh=SovereignFiles.seventh(capsule,derived);
@@ -276,11 +377,17 @@ public final class NativeVault implements AutoCloseable {
     }
     public synchronized String changePassword(String vaultId,char[] oldPassword,char[] nextPassword) throws Exception {
         database();credentials(vaultId,oldPassword,false);credentials(vaultId,nextPassword,true);
-        Crypto.VaultKeys old=Crypto.deriveVaultKeys(vaultId,oldPassword),next=Crypto.deriveVaultKeys(vaultId,nextPassword);
+        Crypto.VaultKeys old=Crypto.deriveVaultKeys(vaultId,oldPassword,Crypto.VaultKdf.read(config)),next=Crypto.deriveVaultKeys(vaultId,nextPassword);
         File stage=stage("rotate");NativeVault staged=new NativeVault(context,stage,relay);boolean uploaded=false,oldDeleted=false;
         try{
             if(!MessageDigest.isEqual(old.kek,keys.kek))throw new IOException("invalid_vault_password");
             if(MessageDigest.isEqual(old.lookup,next.lookup))throw new IOException("NEW_PASSWORD_MUST_DIFFER");
+            boolean deviceSealed=deviceSealed();
+            if(deviceSealed&&!cloudBackupEnabled()){
+                database().checkpoint();NativeIo.copyTree(root,stage);
+                staged.provision(vmk,next,config.getString("hkdfSalt"));staged.relocateAttachments(root);
+                staged.configureDeviceSealed();commitDeviceSealed(staged,"rotate",next);return null;
+            }
             if("external".equals(config.optString("shard7Mode"))||!cloudBackupEnabled()){
                 database().checkpoint();NativeIo.copyTree(root,stage);String browser=staged.provision(vmk,next,config.getString("hkdfSalt"));
                 staged.config.put("shard7Mode","external").put("cloudBackupEnabled",false);staged.relocateAttachments(root);staged.saveConfig();byte[] capsule=staged.shard7File();
@@ -288,6 +395,7 @@ public final class NativeVault implements AutoCloseable {
             }
             if(download(next)!=null)throw new IOException("NEW_CREDENTIALS_ALREADY_IN_USE");syncBackup();database().checkpoint();
             NativeIo.copyTree(root,stage);String browser=staged.provision(vmk,next,config.getString("hkdfSalt"));staged.relocateAttachments(root);
+            if(deviceSealed)staged.configureDeviceSealed();
             staged.config.put("cloudBackupEnabled",true);staged.syncBackup();uploaded=true;
             try{relay.deleteBackup(Crypto.hex(old.lookup),config.getLong("backupVersion"),old.writer);oldDeleted=true;}
             catch(Exception failure){

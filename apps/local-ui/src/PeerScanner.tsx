@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import jsQR from "jsqr";
 import { ScanLine, ImageUp } from "lucide-react";
+import { useBackAction } from "./useBackNavigation";
+import { qrSampleSize } from "./qrSampleSize";
 export function PeerScanner({onPeer}:{onPeer:(uid:string)=>Promise<void>}){
   const [active,setActive]=useState(false),[error,setError]=useState(""),[busy,setBusy]=useState(false);
+  useBackAction(active,()=>setActive(false),110);
   const video=useRef<HTMLVideoElement>(null),stream=useRef<MediaStream|null>(null),locked=useRef(false);
   const accept=async(raw:string)=>{
     const text=raw.trim(),uid=text.startsWith('pigeon://invite?')?text:text.toUpperCase();
@@ -10,9 +13,12 @@ export function PeerScanner({onPeer}:{onPeer:(uid:string)=>Promise<void>}){
     if(locked.current)return;locked.current=true;setBusy(true);
     try{navigator.vibrate?.(8);stream.current?.getTracks().forEach(t=>t.stop());await onPeer(uid);setActive(false);}finally{locked.current=false;setBusy(false);}
   };
-  const decode=(source:CanvasImageSource,w:number,h:number)=>{
-    const canvas=document.createElement("canvas"),scale=Math.min(1,900/Math.max(w,h));canvas.width=Math.round(w*scale);canvas.height=Math.round(h*scale);
-    const ctx=canvas.getContext("2d",{willReadFrequently:true})!;ctx.drawImage(source,0,0,canvas.width,canvas.height);
+  const decode=(source:CanvasImageSource,w:number,h:number,uploadedImage=false)=>{
+    const canvas=document.createElement("canvas");
+    [canvas.width,canvas.height]=qrSampleSize(w,h,uploadedImage);
+    const ctx=canvas.getContext("2d",{willReadFrequently:true})!;
+    if(uploadedImage)ctx.imageSmoothingEnabled=false;
+    ctx.drawImage(source,0,0,canvas.width,canvas.height);
     const pixels=ctx.getImageData(0,0,canvas.width,canvas.height);
     return jsQR(pixels.data,pixels.width,pixels.height,{inversionAttempts:"attemptBoth"})?.data;
   };
@@ -30,5 +36,5 @@ export function PeerScanner({onPeer}:{onPeer:(uid:string)=>Promise<void>}){
     }).catch(()=>{setError("Camera unavailable. Choose a QR image below, or enter the UID.");setActive(false);});
     return()=>{stopped=true;clearTimeout(timer);stop();};
   },[active]);
-  return <section aria-label="Scan Peer QR" className="peer-scanner"><div className="scanner-actions"><button type="button" className="btn-secondary" disabled={busy} onClick={()=>{setError("");setActive(!active);}}><ScanLine size={17}/>{active?"Stop camera":"Scan QR code"}</button><label className="btn-secondary"><ImageUp size={17}/>Choose QR image<input aria-label="Choose QR image" type="file" accept="image/*" className="visually-hidden" disabled={busy} onChange={async e=>{const file=e.target.files?.[0];e.target.value="";if(!file)return;let bitmap:ImageBitmap|undefined;try{setError("");bitmap=await createImageBitmap(file);const value=decode(bitmap,bitmap.width,bitmap.height);if(!value)throw new Error("No QR found. Try a clearer image.");await accept(value);}catch(err:any){setError(err.message);}finally{bitmap?.close();}}}/></label></div>{active&&<video ref={video} className="scanner-preview" autoPlay muted playsInline/>}{busy&&<p role="status" className="field-help">Sending invitation…</p>}{error&&<p role="alert" className="inline-warning">{error}</p>}</section>;
+  return <section aria-label="Scan Peer QR" className="peer-scanner"><div className="scanner-actions"><button type="button" className="btn-secondary" disabled={busy} onClick={()=>{setError("");setActive(!active);}}><ScanLine size={17}/>{active?"Stop camera":"Scan QR code"}</button><label className="btn-secondary"><ImageUp size={17}/>Choose QR image<input aria-label="Choose QR image" type="file" accept="image/*" className="visually-hidden" disabled={busy} onChange={async e=>{const file=e.target.files?.[0];e.target.value="";if(!file)return;let bitmap:ImageBitmap|undefined;try{setError("");bitmap=await createImageBitmap(file);const value=decode(bitmap,bitmap.width,bitmap.height,true);if(!value)throw new Error("No QR found. Try a clearer image.");await accept(value);}catch(err:any){setError(err.message);}finally{bitmap?.close();}}}/></label></div>{active&&<div className="scanner-frame"><video ref={video} className="scanner-preview" autoPlay muted playsInline/></div>}{busy&&<p role="status" className="field-help">Sending invitation…</p>}{error&&<p role="alert" className="inline-warning">{error}</p>}</section>;
 }

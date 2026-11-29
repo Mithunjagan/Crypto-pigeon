@@ -17,7 +17,7 @@ export async function readSovereignFile(file:File,kind:'shard7'|'storage'){
     return bytes;
   }catch(error){bytes.fill(0);throw error;}
 }
-export async function saveSovereignFile(kind:'shard7'|'storage'){
+export async function saveSovereignFile(kind:'shard7'|'storage'|'diagnostics'){
   const native=(window as any).CryptoPigeonFiles;
   if(native){
     return new Promise<void>((resolve,reject)=>{
@@ -29,6 +29,7 @@ export async function saveSovereignFile(kind:'shard7'|'storage'){
       try{native.save(kind,id);}catch(error){cleanup();reject(error);}
     });
   }
+  if(kind==='diagnostics')throw new Error('The native file picker is unavailable.');
   const picker=(window as any).showSaveFilePicker;
   if(!picker)throw new Error('Use the Android app or a browser with a system file-save picker to choose the vault file location.');
   const handle=await picker({suggestedName:kind==='shard7'?'segment-07.cp7':'pigeon.cpvault'});
@@ -38,9 +39,10 @@ export async function saveSovereignFile(kind:'shard7'|'storage'){
 }
 
 export function SovereignStorageSheet({open,onClose,api,onImport,onError}:{open:boolean;onClose:()=>void;api:(path:string,options?:RequestInit)=>Promise<Response>;onImport:(file:File)=>Promise<void>;onError:(message:string)=>void}){
-  const picker=useRef<HTMLInputElement>(null),[cloud,setCloud]=useState(false),[bound,setBound]=useState(false),[busy,setBusy]=useState(false),[notice,setNotice]=useState('');
-  useEffect(()=>{if(!open)return;setNotice('');void api('/api/vault/storage').then(async r=>{if(!r.ok)throw new Error('Storage settings unavailable.');const data=await r.json();setCloud(!!data.cloudBackupEnabled);setBound(!!data.storageBound);}).catch(e=>onError(e.message));},[open]);
-  const save=async(kind:'shard7'|'storage')=>{setBusy(true);setNotice('');try{await saveSovereignFile(kind);if(kind==='shard7'){const r=await api('/api/vault/shard7/saved',{method:'POST'});if(!r.ok)throw new Error('File saved, but vault settings could not be updated.');setCloud(false);}else setBound(true);setNotice(kind==='shard7'?'Segment file saved. Use it on your next cold unlock.':'Encrypted storage file saved.');}catch(e:any){onError(e.message);}finally{setBusy(false);}};
+  const recoveryPicker=useRef<HTMLInputElement>(null),picker=useRef<HTMLInputElement>(null),[cloud,setCloud]=useState(false),[bound,setBound]=useState(false),[busy,setBusy]=useState(false),[notice,setNotice]=useState('');
+  useEffect(()=>{if(!open)return;setNotice('');void api('/api/vault/storage').then(async r=>{if(!r.ok)throw new Error('Storage settings unavailable.');const data=await r.json();setCloud(!!data.cloudBackupEnabled);setBound(!!data.storageBound);setDeviceSealed(!!data.deviceSealed);}).catch(e=>onError(e.message));},[open]);
+  const [deviceSealed,setDeviceSealed]=useState(false);
+  const save=async(kind:'shard7'|'storage')=>{setBusy(true);setNotice('');try{await saveSovereignFile(kind);if(kind==='shard7'){const r=await api('/api/vault/shard7/saved',{method:'POST'});if(!r.ok)throw new Error('File saved, but vault settings could not be updated.');if(!deviceSealed)setCloud(false);}else setBound(true);setNotice(kind==='shard7'?(deviceSealed?'Recovery segment saved for offline storage restore.':'Segment file saved. Use it on your next cold unlock.'):'Encrypted storage file saved.');}catch(e:any){onError(e.message);}finally{setBusy(false);}};
   return <Sheet open={open} onClose={onClose} title="Sovereign App Storage" eyebrow="Your files. Your choice.">
     <div className="stack">
       <p>Your encrypted storage bundle contains your identity, contacts, Signal sessions and messages. Keep its separate segment file safe.</p>
@@ -50,8 +52,22 @@ export function SovereignStorageSheet({open,onClose,api,onImport,onError}:{open:
       <input ref={picker} type="file" accept=".cpvault" className="visually-hidden" tabIndex={-1} aria-label="Select app storage file" onChange={e=>{const file=e.currentTarget.files?.[0];e.currentTarget.value='';if(file)void onImport(file).catch(error=>onError(error.message));}} />
       <p className="field-help">Switching locks this session first. Enter the selected vault’s credentials and load its segment file to open it.</p>
       <button type="button" className="btn-secondary" disabled={busy} onClick={()=>void save('shard7')}>Save separate segment file</button>
+      <button type="button" className="btn-secondary" disabled={busy} onClick={()=>recoveryPicker.current?.click()}>Verify segment-07.cp7</button>
+      <input ref={recoveryPicker} type="file" accept=".cp7" className="visually-hidden" tabIndex={-1} aria-label="Choose recovery key to verify"
+        onChange={async e=>{
+          const file=e.currentTarget.files?.[0];e.currentTarget.value='';
+          if(!file)return;
+          setBusy(true);setNotice('');
+          let bytes:Uint8Array|undefined;
+          try{
+            bytes=await readSovereignFile(file,'shard7');
+            const response=await api('/api/vault/shard7/verify',{method:'POST',body:JSON.stringify({shard7Payload:base64Bytes(bytes)})});
+            setNotice(response.ok?'This recovery key matches your vault.':'Could not verify this recovery key for the open vault.');
+          }catch{setNotice('Choose a valid segment-07.cp7 recovery key to verify.');}
+          finally{bytes?.fill(0);setBusy(false);}
+        }}/>
       <label className="transfer-check"><input type="checkbox" role="switch" aria-label="Automatic Cloud Backup" checked={cloud} disabled={busy} onChange={async e=>{const enabled=e.currentTarget.checked;setBusy(true);try{const r=await api('/api/vault/storage',{method:'POST',body:JSON.stringify({cloudBackupEnabled:enabled})});if(!r.ok)throw new Error('Could not update cloud backup.');setCloud(enabled);}catch(error:any){onError(error.message);}finally{setBusy(false);}}}/><span>Automatic Cloud Backup <strong>{cloud?'ON':'OFF'}</strong></span></label>
-      <p className="field-help">Off by default. When off, database backups are never uploaded to the relay. Encrypted message delivery still uses your relay.</p>
+      <p className="field-help">Off by default. When off, database backups are never uploaded to the relay. Your delivery route controls how encrypted messages travel.</p>
       {notice&&<p role="status" className="field-help">{notice}</p>}
     </div>
   </Sheet>;

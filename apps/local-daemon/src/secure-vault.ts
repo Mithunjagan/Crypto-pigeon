@@ -8,10 +8,10 @@ import { z } from 'zod';
 import { Vault } from './vault.js';
 import { validatePasswordStrength, type WrappedVmkConfig } from './vault-keys.js';
 import { HorcruxStore } from './horcrux.js';
-import { deriveVaultKeys, wipeKeys, seal, unseal, encryptBackup, decryptBackup, writerKeyPair, type VaultKeys } from './vault-dual-key.js';
+import { DEFAULT_VAULT_KDF, deriveVaultKeys, wipeKeys, seal, unseal, encryptBackup, decryptBackup, writerKeyPair, type VaultKeys } from './vault-dual-key.js';
 import { backupSigningPayload, vaultBackupPutSchema, vaultBackupEnvelopeSchema, verifyChallenge, normalizeRelayUrl } from '@crypto-pigeon/protocol';
 
-type SecureConfig = WrappedVmkConfig & { secureVersion: 3; hashes: string[]; fragment7Shard?: string; backupVersion: number; shard7Mode?:'external'; cloudBackupEnabled?:boolean;creationPending?:boolean };
+type SecureConfig = WrappedVmkConfig & { secureVersion: 3; vaultKdf?:typeof DEFAULT_VAULT_KDF; hashes: string[]; fragment7Shard?: string; backupVersion: number; shard7Mode?:'external'; cloudBackupEnabled?:boolean;creationPending?:boolean };
 const snapshotSchema = z.object({format:z.literal(1), vmk:z.string().length(44), hkdfSalt:z.string().length(24),
   database:z.string().max(256*1024*1024), files:z.record(z.string(),z.string()).default({})});
 export class SecureVault extends Vault {
@@ -22,6 +22,18 @@ export class SecureVault extends Vault {
   storageStatus(){return {cloudBackupEnabled:this.cloudBackupEnabled(),externalShard7:(this.config as SecureConfig|null)?.shard7Mode==='external',storageBound:false};}
   async setCloudBackup(enabled:boolean){this.database();this.secureConfig().cloudBackupEnabled=enabled;await this.saveConfig();return this.storageStatus();}
   shard7File(){this.database();const sealed=this.external7??(this.remoteFragment7?Buffer.from(this.remoteFragment7):null);if(!sealed)throw new Error('SHARD7_FILE_REQUIRED');return Buffer.concat([Buffer.from(SHARD_HEADER),sealed]);}
+  verifyShard7(capsule:Buffer){
+    this.database();
+    const config=this.secureConfig(),keys=this.keys;
+    if(!keys||config.shard7Mode!=='external')return false;
+    let share:Buffer|undefined;
+    try{
+      share=seventh(capsule,keys);
+      const actual=crypto.createHash('sha256').update(share).digest(),expected=Buffer.from(config.hashes[6],'hex');
+      return expected.length===actual.length&&crypto.timingSafeEqual(actual,expected);
+    }catch{return false;}
+    finally{share?.fill(0);}
+  }
   override async initialize(){await super.initialize();if((this.config as SecureConfig|null)?.creationPending){await rename(this.rootDir,this.rootDir+'.abandoned-create-'+Date.now());this.config=null;}}
   async confirmShard7Saved(){this.database();this.secureConfig().shard7Mode='external';this.secureConfig().cloudBackupEnabled=false;this.secureConfig().creationPending=false;await this.saveConfig();}
   isDecoyActive(){return !!this.decoy;}
@@ -74,7 +86,7 @@ export class SecureVault extends Vault {
       const split=await this.fragments.scatter(bytes,keys.mask,keys.backup,externalSeventh);
       this.config={version:2,secureVersion:3,wrappedVmk:'',vmkNonce:wrapped.nonce,hkdfSalt,vmkVersion:1,
         createdAt:new Date().toISOString(),kdfParams:{algorithm:'argon2id',memoryCost:65536,timeCost:3,parallelism:1,argon2Salt:''},
-        hashes:split.hashes,backupVersion:0} as SecureConfig;
+        hashes:split.hashes,backupVersion:0,vaultKdf:DEFAULT_VAULT_KDF} as SecureConfig;
       this.remoteFragment7=split.fragment7Shard;this.keys=keys;this.vmk=Buffer.from(vmk);this.clientPresent=true;
       return split.clientShard;
     } finally {bytes.fill(0);}
@@ -110,7 +122,7 @@ export class SecureVault extends Vault {
     if(this.decoy){this.decoy.lock();this.decoy=null;}
     if(!this.isLocked())throw new Error('vault_already_unlocked');
     if(!this.isSecure()){await super.unlock(password);return;}
-    const config=this.secureConfig();const keys=await deriveVaultKeys(vaultId,password);
+    const config=this.secureConfig();const keys=await deriveVaultKeys(vaultId,password,config.vaultKdf);
     let wrapped:Buffer|undefined;let vmk:Buffer|undefined;
     try {
       if(config.shard7Mode==='external'){
@@ -255,7 +267,7 @@ export class SecureVault extends Vault {
     if(!this.isSecure()){await super.changePassword(oldPassword,newPassword);return {};}
     if(!this.keys || !this.vmk || this.isLocked())throw new Error('vault_locked');
     const strength=validatePasswordStrength(newPassword);if(!strength.valid)throw new Error(strength.error);
-    const oldKeys=await deriveVaultKeys(vaultId,oldPassword);
+    const oldKeys=await deriveVaultKeys(vaultId,oldPassword,this.secureConfig().vaultKdf);
     const nextKeys=await deriveVaultKeys(vaultId,newPassword);
     const stage=this.rootDir+'.rotate-'+crypto.randomBytes(8).toString('hex');
     const staged=new SecureVault(stage,this.relayUrl);

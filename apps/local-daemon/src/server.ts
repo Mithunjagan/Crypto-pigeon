@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import {profile,queueControl,flushControls,typingUntil} from './consumer.js';
 import { fileURLToPath } from 'node:url';
 import { join, dirname, basename, resolve } from 'node:path';
-import { readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import Fastify from 'fastify';
 import type { FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
@@ -13,10 +13,10 @@ import {fileEnvelope,STORAGE_HEADER} from './sovereign-files.js';
 import { vaultCredentialsSchema, vaultOpenSchema, vaultRestoreSchema, formatPublicUid, normalizeRelayUrl } from '@crypto-pigeon/protocol';
 import { LocalSignalStore } from './signal-store.js';
 import { RelayClient, RelayClientError } from './relay-client.js';
-import { TorOnionTransport, initializeTorSchema,cleanupTorSpool } from './tor-transport.js';
+import { TorOnionTransport, initializeTorSchema,cleanupTorSpool,parseTorBridges,torBridgePlugin } from './tor-transport.js';
 import { TorRouting } from './tor-routing.js';
 import { TorRecoveryWakeup } from './tor-recovery.js';
-import { ownServerlessInvite,importServerlessContact } from './serverless-contacts.js';
+import { ownServerlessInvite,importServerlessContact,verifyServerlessInvite } from './serverless-contacts.js';
 import { setSecurityHeaders } from './security.js';
 import {
   generateBootstrapSecret,
@@ -68,14 +68,47 @@ let torDatabase:unknown;
 function stopTor(){torGeneration++;torRouting.transport?.close();torRouting.transport=undefined;torDatabase=undefined;torRetryAt=0;}
 torRouting.prepareRelay=async body=>{
   if(vault.isLocked()||quickLocked||torRouting.mode!=='HYBRID_TOR_RELAY')return;
-  const generation=torGeneration,db=vault.database(),active=getStore(),prepared:Array<()=>Promise<Response>>=[];
-  const prepare=async(path:string,payload:any)=>prepared.push(await relayClient.prepareRequest(vault,active,path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)}));
-  const blobs=db.prepare(`SELECT b.* FROM tor_blobs b JOIN tor_attachment_links l ON l.blob_id=b.blob_id JOIN attachments a ON a.attachment_id=l.attachment_id JOIN message_outbox o ON o.message_id=a.message_id WHERE o.envelope_id=?`).all<any>([body.envelopeId]);
-  for(const blob of blobs){const chunks=db.prepare('SELECT chunk_index,nonce,ciphertext FROM tor_chunks WHERE blob_id=? ORDER BY chunk_index').all<any>([blob.blob_id]);if(chunks.length!==blob.chunk_count)throw new Error('CHUNKS_INCOMPLETE');await prepare('/api/attachments/upload',{blobId:blob.blob_id,chunkCount:blob.chunk_count,totalSize:blob.total_size});for(const part of chunks)await prepare(`/api/attachments/${blob.blob_id}/chunks`,{chunkIndex:part.chunk_index,nonce:part.nonce,ciphertext:part.ciphertext});}
-  await prepare('/api/messages/send',body);
-  return async()=>{let response=new Response(null,{status:503});for(const request of prepared){if(generation!==torGeneration)throw new Error('VAULT_SESSION_CHANGED');response=await request();if(!response.ok)break;}return response;};
+  const generation=torGeneration,db=vault.database(),active=getStore();
+  const prepare=(path:string,payload:any)=>relayClient.prepareRequest(vault,active,path,{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+  const blobs=db.prepare(`SELECT b.* FROM tor_blobs b JOIN tor_attachment_links l ON l.blob_id=b.blob_id JOIN attachments a ON a.attachment_id=l.attachment_id JOIN message_outbox o ON o.message_id=a.message_id WHERE o.envelope_id=?`)
+    .all<{blob_id:string;chunk_count:number;total_size:number}>([body.envelopeId]);
+  const assertActive=()=>{
+    if(generation!==torGeneration||vault.isLocked()||quickLocked||vault.database()!==db)
+      throw new Error('VAULT_SESSION_CHANGED');
+  };
+  return async()=>{
+    for(const blob of blobs){
+      const meta=await serialized(async()=>{
+        assertActive();
+        return prepare('/api/attachments/upload',{blobId:blob.blob_id,chunkCount:blob.chunk_count,totalSize:blob.total_size});
+      });
+      assertActive();
+      const response=await meta();
+      if(!response.ok)return response;
+      for(let index=0;index<blob.chunk_count;index++){
+        const send=await serialized(async()=>{
+          assertActive();
+          const chunk=db.prepare('SELECT chunk_index AS chunkIndex,nonce,ciphertext FROM tor_chunks WHERE blob_id=? AND chunk_index=?').get([blob.blob_id,index]);
+          if(!chunk)throw new Error('CHUNKS_INCOMPLETE');
+          return prepare(`/api/attachments/${blob.blob_id}/chunks`,chunk);
+        });
+        assertActive();
+        const response=await send();
+        if(!response.ok)return response;
+      }
+    }
+    const send=await serialized(async()=>{assertActive();return prepare('/api/messages/send',body);});
+    assertActive();
+    return send();
+  };
 };
 torRouting.prepareRelayDownload=async path=>{if(vault.isLocked()||quickLocked||torRouting.mode!=='HYBRID_TOR_RELAY')return;return relayClient.prepareRequest(vault,getStore(),path,{method:'GET'});};
+const torBinary=()=>process.env.TOR_BINARY??join(process.cwd(),'artifacts','tor','tor.exe');
+function savedTorBridges(){
+  const db=vault.database();initializeTorSchema(db);
+  return db.prepare('SELECT bridges FROM tor_bridges WHERE singleton=1').get<{bridges:string}>()?.bridges??'';
+}
 async function ensureTor(){
   if(vault.isLocked()||quickLocked||vault.isDecoyActive())return;
   const db=vault.database();if(torDatabase!==db){initializeTorSchema(db);const saved=db.prepare('SELECT mode FROM tor_settings WHERE singleton=1').get<{mode:string}>();torRouting.mode=saved&&['DIRECT_TOR_P2P','HYBRID_TOR_RELAY','RELAY_ONLY'].includes(saved.mode)?saved.mode as typeof torRouting.mode:'DIRECT_TOR_P2P';torDatabase=db;}
@@ -87,11 +120,12 @@ async function ensureTor(){
     const transport=new TorOnionTransport(()=>vault.database(),()=>({deviceId:identity.deviceId,...activeStore.getDeviceAuthKeyPair()}),serialized);
     transport.onReady=()=>{if(generation===torGeneration&&torRouting.transport===transport)torRecovery.wake();};
     torRouting.transport=transport;
-    void transport.start(process.env.TOR_BINARY??join(process.cwd(),'artifacts','tor','tor.exe'),join(env.CRYPTO_PIGEON_HOME,'tor')).then(()=>{if(generation!==torGeneration)transport.close();else changes.publish('TRANSPORT_CHANGED');}).catch(()=>{transport.close();if(torRouting.transport===transport)torRouting.transport=undefined;torRetryAt=Date.now()+30000;}).finally(()=>{torStarting=false;});
+    void transport.start(torBinary(),join(env.CRYPTO_PIGEON_HOME,'tor'),parseTorBridges(savedTorBridges())).then(()=>{if(generation!==torGeneration)transport.close();else changes.publish('TRANSPORT_CHANGED');}).catch(()=>{transport.close();if(torRouting.transport===transport)torRouting.transport=undefined;torRetryAt=Date.now()+30000;}).finally(()=>{torStarting=false;});
   }catch{torStarting=false;torRetryAt=Date.now()+30000;}
 }
 async function retryTorQueues(){await serialized(async()=>{
   if(vault.isLocked()||quickLocked||vault.isDecoyActive())return;await ensureTor();
+  torRouting.transport?.pruneNonces();
   cleanupTorSpool(vault.database());
   if(!getStore().isRegistered())return;
   try{const received=await syncMessages(vault,getStore(),relayClient);await flushOutbox(vault,getStore(),relayClient);await flushControls(vault,getStore(),relayClient);if(received){changes.publish('MESSAGES_CHANGED');backups.schedule();}}catch{/* Durable queues survive network failure. */}
@@ -191,7 +225,37 @@ app.post('/api/vault/create', async (request: FastifyRequest, reply: FastifyRepl
 
 function torStatus(){return {...(torRouting.transport?.status()??{activeTransport:torRouting.mode==='RELAY_ONLY'?'Encrypted Relay':'Tor connecting',serverless:false,bootstrapPercent:0}),mode:torRouting.mode,transferError:torRouting.lastTransferError||undefined};}
 app.get('/api/transport/status',async()=>torStatus());
-app.get('/api/transport/privacy',async()=>({...torStatus(),relayOnly:torRouting.mode==='RELAY_ONLY',blindRouting:false,duressArmed:vault.duressArmed(),liveRelayAnonymity:false}));
+function sendsActivity(kind:'typing'|'read_receipt') {
+  return !vault.isLocked() && !!vault.database().prepare('SELECT 1 FROM message_privacy WHERE kind=?').get([kind]);
+}
+function transportPrivacy() {
+  return {...torStatus(),relayOnly:torRouting.mode==='RELAY_ONLY',blindRouting:false,duressArmed:vault.duressArmed(),liveRelayAnonymity:false,
+    bridges:vault.isLocked()?"":savedTorBridges(),typingIndicators:sendsActivity('typing'),readReceipts:sendsActivity('read_receipt')};
+}
+app.get('/api/transport/privacy',async()=>transportPrivacy());
+app.post('/api/transport/privacy',async request=>{
+  const {kind,enabled}=z.object({kind:z.enum(['typing','read_receipt']),enabled:z.boolean()}).parse(request.body);
+  vault.database().prepare(enabled?'INSERT OR IGNORE INTO message_privacy(kind) VALUES(?)':'DELETE FROM message_privacy WHERE kind=?').run([kind]);
+  backups.schedule();
+  return transportPrivacy();
+});
+app.post('/api/transport/bridges',async(request,reply)=>{
+  const {bridges}=z.object({bridges:z.string().max(8192)}).parse(request.body);
+  let lines:string[];
+  try{lines=parseTorBridges(bridges);}catch{return reply.code(400).send({error:'INVALID_TOR_BRIDGES'});}
+  if(lines.length&&!existsSync(torBridgePlugin(torBinary())))return reply.code(503).send({error:'TOR_BRIDGE_TRANSPORT_UNAVAILABLE'});
+  initializeTorSchema(vault.database());
+  const saved=lines.join('\n');
+  vault.database().prepare('INSERT OR REPLACE INTO tor_bridges VALUES(1,?)').run([saved]);
+  stopTor();await ensureTor();backups.schedule();
+  return {bridges:saved};
+});
+app.post('/api/diagnostics/export',async()=>{
+  vault.database();
+  const status=torStatus();
+  return {schemaVersion:1,platform:'desktop',transportMode:status.mode,torBootstrapPercent:status.bootstrapPercent,
+    torOnline:status.serverless};
+});
 app.post('/api/transport/config',async request=>{const mode=z.object({mode:z.enum(['DIRECT_TOR_P2P','HYBRID_TOR_RELAY','RELAY_ONLY'])}).parse(request.body).mode;initializeTorSchema(vault.database());vault.database().prepare('INSERT OR REPLACE INTO tor_settings VALUES(1,?)').run([mode]);stopTor();relayClient.clearSession();await ensureTor();return torStatus();});
 app.post('/api/duress/config',async request=>vault.configureDuress(z.object({duressId:z.string().min(16).max(256)}).parse(request.body).duressId));
 
@@ -233,6 +297,12 @@ app.post('/api/vault/storage/import',async request=>{
 });
 app.get('/api/vault/files/shard7',async(_request,reply)=>reply.type('application/octet-stream').send(vault.shard7File()));
 app.get('/api/vault/files/storage',async(_request,reply)=>reply.type('application/octet-stream').send(vault.exportStorage()));
+app.post('/api/vault/shard7/verify',async(request,reply)=>{
+  const {shard7Payload}=z.object({shard7Payload:z.string().max(4096)}).parse(request.body);
+  const bytes=Buffer.from(shard7Payload,'base64');
+  try{return vault.verifyShard7(bytes)?{ok:true}:reply.code(400).send({error:'SHARD7_FILE_MISMATCH'});}
+  finally{bytes.fill(0);}
+});
 app.post('/api/vault/shard7/saved',async()=>{await vault.confirmShard7Saved();return {ok:true};});
 app.get('/api/events',async(request,reply)=>{
   if(vault.isLocked())return reply.code(409).send({error:'vault_locked'});
@@ -318,6 +388,7 @@ app.post('/api/profile',async request=>{
 });
 app.post('/api/control',async request=>{
  const body=z.object({conversationId:z.string().uuid(),type:z.enum(['typing','read_receipt'])}).parse(request.body);
+ if(!sendsActivity(body.type))return {ok:true};
  const db=vault.database(),payload:any={type:body.type};
  if(body.type==='typing')payload.expiresAt=Date.now()+5000;
  else{const link=db.prepare("SELECT l.remote_id FROM message_links l JOIN messages m ON m.message_id=l.message_id WHERE m.conversation_id=? AND m.direction='received' ORDER BY m.rowid DESC LIMIT 1").get<any>([body.conversationId]);if(!link)return {ok:true};payload.upToMessageId=link.remote_id;}
@@ -352,9 +423,43 @@ app.post('/api/contacts/add', async (request: FastifyRequest) => {
   backups.schedule();return {...result,backupPending:true};
 });
 app.get('/api/contacts/invite',async(_request,reply)=>{await ensureTor();if(!torRouting.transport?.status().serverless)return reply.code(503).send({error:'TOR_NOT_READY'});return {uri:await ownServerlessInvite(vault,getStore(),torRouting.transport.address())};});
-app.post('/api/contacts/import',async request=>{const {uri}=z.object({uri:z.string().max(4096)}).parse(request.body);const contact=await importServerlessContact(vault,getStore(),uri);backups.schedule();changes.publish('CONTACTS_CHANGED');return contact;});
+app.post('/api/contacts/invite-preview',async(request,reply)=>{
+  try{
+    const {uri}=z.object({uri:z.string().max(4096)}).parse(request.body);
+    const invite=verifyServerlessInvite(uri);
+    if(invite.deviceId===(await getStore().ensureIdentity()).deviceId)return reply.code(400).send({error:'SELF_INVITE'});
+    const transport=torRouting.transport?.status();
+    return {username:invite.username,publicUid:invite.publicUid,torReady:!!transport?.serverless&&transport.descriptorPublished};
+  }catch{return reply.code(400).send({error:'INVALID_INVITE'});}
+});
+app.post('/api/contacts/import',async request=>{const {uri}=z.object({uri:z.string().max(4096)}).parse(request.body);const contact=await importServerlessContact(vault,getStore(),uri);torRouting.transport?.refreshPins();backups.schedule();changes.publish('CONTACTS_CHANGED');return contact;});
 
 // Conversation authorization is recipient-controlled.  A contact prekey
+app.post('/api/contacts/:contactId/:action',async(request,reply)=>{
+  const {contactId,action}=z.object({contactId:z.string(),action:z.enum(['block','remove'])}).parse(request.params);
+  const db=vault.database();initializeTorSchema(db);
+  const peer=db.prepare('SELECT device_id FROM remote_contacts WHERE contact_id=?').get<{device_id:string}>([contactId]);
+  if(!peer)return reply.code(404).send({error:'CONTACT_NOT_FOUND'});
+  const attachments=db.prepare('SELECT a.attachment_id FROM attachments a JOIN messages m ON a.message_id=m.message_id JOIN conversations c ON c.conversation_id=m.conversation_id WHERE c.contact_id=?')
+    .all<{attachment_id:string}>([contactId]);
+  db.transaction(()=>{
+    db.prepare('INSERT OR REPLACE INTO contact_revocations VALUES(?,?,?)').run([contactId,peer.device_id,action==='block'?1:0]);
+    db.prepare('DELETE FROM peer_onions WHERE contact_id=?').run([contactId]);
+    db.prepare("DELETE FROM tor_inbox WHERE json_extract(envelope,'$.senderId')=?").run([peer.device_id]);
+    for(const table of ['control_outbox','contact_routing','peer_profiles','contacts']){
+      if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get([table]))
+        db.prepare('DELETE FROM '+table+' WHERE contact_id=?').run([contactId]);
+    }
+  })();
+  stopTor();typingUntil.clear();
+  for(const row of attachments){
+    if(!/^[a-f0-9]{32}$/.test(row.attachment_id))continue;
+    const file=vault.attachmentPath(row.attachment_id);
+    try{unlinkSync(file);}catch{}
+  }
+  cleanupTorSpool(db);backups.schedule();changes.publish('CONTACTS_CHANGED');
+  return {ok:true,backupPending:true};
+});
 app.post('/api/contacts/:contactId/verify',async(request,reply)=>{
   const id=z.string().parse((request.params as any).contactId);
   const {safetyNumber}=z.object({safetyNumber:z.string().regex(/^\d{60}$/)}).parse(request.body);

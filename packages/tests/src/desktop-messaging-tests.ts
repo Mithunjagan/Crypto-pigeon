@@ -46,6 +46,33 @@ export function registerDesktopMessagingTests(test:(name:string,fn:()=>void|Prom
       assert.equal(bobVault.database().prepare('SELECT count(*) AS n FROM messages').get<{n:number}>()!.n,1);
     } finally {aliceVault.lock();bobVault.lock();await rm(root,{recursive:true,force:true});}
   });
+  test('Simultaneous offline PQXDH first messages decrypt and both peers can continue',async()=>{
+    const root=await mkdtemp(join(tmpdir(),'cp-pqxdh-collision-'));
+    const aliceVault=new Vault(join(root,'alice')),bobVault=new Vault(join(root,'bob'));
+    try {
+      await Promise.all([aliceVault.create('FixturePass123!'),bobVault.create('FixturePass456!')]);
+      const alice=new LocalSignalStore(aliceVault.database()),bob=new LocalSignalStore(bobVault.database());
+      const [aliceBundle,bobBundle]=await Promise.all([alice.ensureIdentity(),bob.ensureIdentity()]);
+      alice.setAccount(aliceBundle.deviceId);
+      bob.setAccount(bobBundle.deviceId);
+      await Promise.all([
+        establishSession(alice,bob.localAddress(),{...bobBundle,oneTimePrekey:null,pqOneTimePrekey:null}),
+        establishSession(bob,alice.localAddress(),{...aliceBundle,oneTimePrekey:null,pqOneTimePrekey:null}),
+      ]);
+      const [fromAlice,fromBob]=await Promise.all([
+        encryptPayload(alice,bob.localAddress(),'Alice first'),
+        encryptPayload(bob,alice.localAddress(),'Bob first'),
+      ]);
+      assert.equal(await decryptPayload(bob,alice.localAddress(),fromAlice.ciphertext,fromAlice.type),'Alice first');
+      assert.equal(await decryptPayload(alice,bob.localAddress(),fromBob.ciphertext,fromBob.type),'Bob first');
+      const reply=await encryptPayload(alice,bob.localAddress(),'Alice continues');
+      assert.equal(await decryptPayload(bob,alice.localAddress(),reply.ciphertext,reply.type),'Alice continues');
+      const confirmation=await encryptPayload(bob,alice.localAddress(),'Bob continues');
+      assert.equal(await decryptPayload(alice,bob.localAddress(),confirmation.ciphertext,confirmation.type),'Bob continues');
+    } finally {
+      aliceVault.lock();bobVault.lock();await rm(root,{recursive:true,force:true});
+    }
+  });
   test('Relay configuration blocks remote HTTP, URL credentials and HTTPS downgrade routes', () => {
     assert.equal(normalizeRelayUrl('https://relay.test/'), 'https://relay.test');
     assert.equal(normalizeRelayUrl('http://127.0.0.1:8443', true), 'http://127.0.0.1:8443');

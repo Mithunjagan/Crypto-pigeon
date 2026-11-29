@@ -16,7 +16,7 @@ import org.json.*;
 /** On-device control/inspection only. Peer envelopes and media always use production Tor. */
 final class OnePhoneTorInstrumentation {
     private Instrumentation runner;private Context context;private NativeEngine engine;private LocalBridge bridge;private MainActivity activity;
-    private File controlDir;private String cookie,csrf,runId,conversation,peerLabel="",pausePin;private long started;private boolean finish;private volatile boolean stopWatchdog;
+    private File controlDir;private String cookie,csrf,runId,conversation,peerLabel="";private JSONObject offlineUnlock;private long started;private boolean finish;private volatile boolean stopWatchdog;
     private final JSONArray results=new JSONArray();
     private void stage(String value) throws Exception {write("stage.json",new JSONObject().put("stage",value).put("elapsedMs",SystemClock.elapsedRealtime()-started));}
     private static void check(boolean value,String code){if(!value)throw new AssertionError(code);}
@@ -97,10 +97,9 @@ final class OnePhoneTorInstrumentation {
         if(action.equals("UI_RECEIVED")){String expected=peerLabel.isEmpty()?"Laptop to phone வணக்கம் 🌍🕊️ "+runId:"Phone "+(peerLabel.equals("A")?"B":"A")+" to peer தமிழ் 🌍🕊️ "+runId;awaitVisible("document.body.textContent.includes("+JSONObject.quote(expected)+")","RECEIVED_TEXT_NOT_VISIBLE");pass("Real WebView displays the live peer Tamil and emoji message");return ok();}
         if(action.equals("ARM_BACKGROUND")){context.getSystemService(NotificationManager.class).cancel(73);return snapshot();}
         if(action.equals("OFFLINE_SEND")){sendText(peerLabel.isEmpty()?"Phone offline recovery தமிழ் "+runId:phoneText("offline recovery"));JSONObject state=snapshot();check(state.getInt("outbox")>0,"OUTBOX_NOT_PERSISTED");pass("Phone persisted encrypted outbox while peer listener was stopped");return state;}
-        if(action.equals("PAUSE_PEER")){TorOnionTransport old=(TorOnionTransport)field(engine,"tor");java.lang.Process process=old==null?null:(java.lang.Process)field(old,"process");pausePin=String.format(Locale.ROOT,"%04d",new java.security.SecureRandom().nextInt(10000));call("/api/session/pin",new JSONObject().put("pin",pausePin));call("/api/session/lock",new JSONObject());long end=SystemClock.elapsedRealtime()+10000;while(PigeonForegroundService.running()&&SystemClock.elapsedRealtime()<end)Thread.sleep(100);check(!engine.deliveryEnabled()&&!PigeonForegroundService.running()&&(process==null||!process.isAlive())&&(old==null||old.stopped()),"PAUSED_PEER_STILL_ACTIVE");pass("PIN pause stopped the native onion listener and foreground service");return snapshot();}
-        if(action.equals("RESUME_PEER")){check(pausePin!=null,"PEER_NOT_PAUSED");call("/api/session/unlock",new JSONObject().put("pin",pausePin));pausePin=null;return snapshot();}
+        if(action.equals("RESUME_PEER")){check(engine.state().equals("locked")&&offlineUnlock!=null,"PEER_NOT_PAUSED");call("/api/vault/open",offlineUnlock);refreshVisibleSession();return snapshot();}
         if(action.equals("SNAPSHOT"))return snapshot();
-        if(action.equals("LOCK")){
+        if(action.equals("LOCK")||action.equals("PAUSE_PEER")){
             TorOnionTransport old=(TorOnionTransport)field(engine,"tor");java.lang.Process process=old==null?null:(java.lang.Process)field(old,"process");call("/api/vault/lock",new JSONObject());long end=SystemClock.elapsedRealtime()+10000;while(PigeonForegroundService.running()&&SystemClock.elapsedRealtime()<end)Thread.sleep(100);
             check(!PigeonForegroundService.running()&&!engine.deliveryEnabled(),"SERVICE_STILL_ACTIVE_AFTER_LOCK");check(old==null||old.stopped(),"TOR_NOT_STOPPED");check(process==null||!process.isAlive(),"TOR_PROCESS_SURVIVED_LOCK");check(old==null||((java.util.concurrent.ScheduledExecutorService)field(old,"monitor")).isShutdown(),"TOR_MONITOR_SURVIVED_LOCK");pass("Vault lock stopped foreground service, Tor process and Tor monitor");return snapshot();
         }
@@ -120,8 +119,9 @@ final class OnePhoneTorInstrumentation {
             activity=(MainActivity)runner.startActivitySync(new Intent(context,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             runner.runOnMainSync(()->activity.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON));
             stage("vault_create");
-            JSONObject created=call("/api/vault/create",new JSONObject().put("vaultId",id).put("password",password));stage("vault_created");shard=created.getString("clientShard");capsule=Crypto.unb64(created.getString("shard7FileBytes"));NativeIo.atomic(new File(controlDir,"segment-07.cp7"),capsule);call("/api/vault/shard7/saved",new JSONObject());stage("vault_segment_confirmed");call("/api/vault/lock",new JSONObject());stage("vault_locked");Thread.sleep(1000);
-            stage("vault_cold_open");call("/api/vault/open",new JSONObject().put("vaultId",id).put("password",password).put("clientShard",shard).put("shard7Payload",Crypto.b64(capsule)));
+            JSONObject created=call("/api/vault/create",new JSONObject().put("vaultId",id).put("password",password));stage("vault_created");shard=created.getString("clientShard");capsule=Crypto.unb64(created.getString("shard7FileBytes"));call("/api/vault/shard7/saved",new JSONObject());stage("vault_segment_confirmed");call("/api/vault/lock",new JSONObject());stage("vault_locked");Thread.sleep(1000);
+            offlineUnlock=new JSONObject().put("vaultId",id).put("password",password).put("clientShard",shard).put("shard7Payload",Crypto.b64(capsule));
+            stage("vault_cold_open");call("/api/vault/open",offlineUnlock);
             File torDir=new File((File)field(engine,"vaultRoot"),"tor");check(torDir.mkdirs()||torDir.isDirectory(),"TOR_DIRECTORY_FAILED");
             String[] publicFiles=runner.getContext().getAssets().list("tor-public-cache");if(publicFiles!=null)for(String name:publicFiles)if(Arrays.asList("cached-certs","cached-microdesc-consensus","cached-microdescs","cached-microdescs.new","cached-descriptors","cached-descriptors.new").contains(name)){try(InputStream in=runner.getContext().getAssets().open("tor-public-cache/"+name)){NativeIo.atomic(new File(torDir,name),NativeIo.read(in,32*1024*1024));}}
             engine.startBackgroundDelivery();call("/api/access/apply",new JSONObject().put("username","phone_"+(peerLabel.isEmpty()?"":peerLabel.toLowerCase(Locale.ROOT)+"_")+runId.substring(0,8)));pass("Isolated native vault cold-unlocked with all fragments and local activation");
@@ -131,6 +131,6 @@ final class OnePhoneTorInstrumentation {
             String last="";long testDeadline=SystemClock.elapsedRealtime()+45*60000;
             while(!finish&&SystemClock.elapsedRealtime()<testDeadline){File file=new File(controlDir,"command.json");if(file.isFile())try{JSONObject input=NativeIo.json(file,16384);String next=input.getString("id");if(!next.equals(last)){last=next;try{JSONObject result=command(input);write("response.json",ok().put("id",next).put("result",result));}catch(Throwable error){write("response.json",new JSONObject().put("id",next).put("ok",false).put("error",error.getClass().getSimpleName()));throw error;}}}catch(org.json.JSONException partial){/* ADB control write may still be completing. */}Thread.sleep(200);}
             check(finish,"PHONE_TEST_DEADLINE");return results;
-        }finally{stopWatchdog=true;Crypto.wipe(capsule);password=null;id=null;try{if(engine.deliveryEnabled())call("/api/vault/lock",new JSONObject());}catch(Exception ignored){}bridge.close();runtime.set(null,null);if(activity!=null)runner.runOnMainSync(()->activity.finish());}
+        }finally{stopWatchdog=true;Crypto.wipe(capsule);offlineUnlock=null;password=null;id=null;try{if(engine.deliveryEnabled())call("/api/vault/lock",new JSONObject());}catch(Exception ignored){}bridge.close();runtime.set(null,null);if(activity!=null)runner.runOnMainSync(()->activity.finish());}
     }
 }

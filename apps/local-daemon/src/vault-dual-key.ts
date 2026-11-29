@@ -4,18 +4,24 @@ import { gzipSync, gunzipSync } from 'node:zlib';
 import { deriveSubkey } from './vault-keys.js';
 
 export const MAX_BACKUP_BYTES = 64 * 1024 * 1024;
-export async function deriveVaultKeys(vaultId: string, password: string) {
+export const DEFAULT_VAULT_KDF = { m: 65536, t: 3, p: 1, version: 19 };
+export async function deriveVaultKeys(vaultId: string, password: string, kdf=DEFAULT_VAULT_KDF) {
+  const {m,t,p,version}=kdf;
+  if(!Number.isInteger(m)||m<65536||m>262144||!Number.isInteger(t)||t<3||t>8||!Number.isInteger(p)||p<1||p>4||version!==19)
+    throw new Error('INVALID_VAULT_KDF');
   // Public deterministic salt is necessary for file-free restore. Vault IDs
   // are exact UTF-8 strings: do not silently trim or normalize user secrets.
   const salt = crypto.createHash('sha256').update('cp-vault-root-v1\0').update(vaultId).digest();
-  const root = await argon2.hash(password, { type: argon2.argon2id, salt,
-    memoryCost: 65536, timeCost: 3, parallelism: 1, hashLength: 32, raw: true });
+  const bytes=Buffer.from(password);
+  let root:Buffer|undefined;
   try {
-    const key = (context: string) => deriveSubkey(root, salt, context);
+    root=await argon2.hash(bytes,{type:argon2.argon2id,salt,memoryCost:m,timeCost:t,parallelism:p,version,hashLength:32,raw:true});
+    const active=root;
+    const key = (context: string) => deriveSubkey(active, salt, context);
     return { kek: key('cp-vault-kek-v1'), lookup: key('cp-vault-lookup-v1'),
       backup: key('cp-vault-backup-cipher-v1'), mask: key('cp-horcrux-share6-mask-v1'),
       writer: key('cp-vault-backup-writer-v1') };
-  } finally { root.fill(0); salt.fill(0); }
+  } finally { bytes.fill(0);root?.fill(0);salt.fill(0); }
 }
 export type VaultKeys = Awaited<ReturnType<typeof deriveVaultKeys>>;
 export function wipeKeys(keys: VaultKeys | null) { if(keys) Object.values(keys).forEach(k => k.fill(0)); }

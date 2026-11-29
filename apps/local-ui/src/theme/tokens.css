@@ -1,0 +1,40 @@
+:root {
+  --bg-canvas: #090a12;
+  --bg-surface-1: #131522;
+  --bg-surface-2: #1b1e30;
+  --bg-glass: rgba(22, 24, 38, .78);
+  --border-subtle: rgba(255, 255, 255, .07);
+  --border-focus: rgba(167, 139, 250, .55);
+  --accent-primary-grad: linear-gradient(135deg, #a875ff 0%, #7c4dff 100%);
+  --accent-glow: rgba(139, 92, 246, .35);
+  --chip-active-bg: #fff;
+  --chip-active-fg: #090a12;
+  --chip-idle-bg: rgba(255, 255, 255, .08);
+  --chip-idle-fg: #c7cadb;
+  --text-primary: #f8f9fc;
+  --text-secondary: #8e93aa;
+  --text-muted: #5d627a;
+  --status-tor-ok: #8b5cf6;
+  --status-success: #34d399;
+  --status-warn: #f59e0b;
+  --status-danger: #ef4444;
+
+  --bg: var(--bg-canvas);
+  --bg-1: var(--bg-surface-1);
+  --bg-2: var(--bg-surface-2);
+  --bg-3: #333750;
+  --fill: #171929;
+  --fill-2: #22253a;
+  --sep: var(--border-subtle);
+  --text: var(--text-primary);
+  --text-2: var(--chip-idle-fg);
+  --text-3: var(--text-secondary);
+  --blue: #bfa5ff;
+  --green: var(--status-success);
+  --red: #ff858c;
+  --orange: var(--status-warn);
+  --received: #181b2a;
+  --r-sm: 12px;
+  --r-md: 16px;
+  --r-lg: 22px;
+}

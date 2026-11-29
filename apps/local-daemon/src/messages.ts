@@ -44,6 +44,8 @@ export async function addContactAndSession(
   const bundle = (await res.json()) as any;
 
   const address = ProtocolAddress.new(bundle.recipientUserId, bundle.signalDeviceId);
+  if(db.prepare('SELECT 1 FROM contact_revocations WHERE blocked=1 AND (contact_id=? OR device_id=?)').get([address.toString(),bundle.recipientDeviceId]))
+    throw new Error('CONTACT_BLOCKED');
   await establishSession(store, address, bundle);
 
   const contactId = address.toString();
@@ -64,6 +66,7 @@ export async function addContactAndSession(
   db.prepare('UPDATE contacts SET username = ?, public_uid = ?, safety_number_hash = ?, identity_changed = 0 WHERE contact_id = ?')
     .run([bundle.recipientUsername ?? username, bundle.publicUid ?? null, safetyNumber, contactId]);
 
+  db.prepare("DELETE FROM contact_revocations WHERE blocked=0 AND (contact_id=? OR device_id=?)").run([contactId,bundle.recipientDeviceId]);
   return {
     conversationId: findOrCreateConversation(db, contactId),
     verified: false,
@@ -232,6 +235,11 @@ export async function syncMessages(
       continue;
     }
 
+    if(db.prepare('SELECT 1 FROM contact_revocations WHERE device_id=?').get([envelope.senderId])){
+      acks.push(envelope.envelopeId);
+      continue;
+    }
+
     // Decode indivisible bytes: type (1 byte) + ciphertext
     const combinedBytes = Buffer.from(envelope.ciphertext, 'base64');
     const type = combinedBytes[0];
@@ -256,6 +264,10 @@ export async function syncMessages(
 
       const bundle = (await bundleRes.json()) as any;
       const address = ProtocolAddress.new(bundle.recipientUserId, bundle.signalDeviceId);
+      if(db.prepare('SELECT 1 FROM contact_revocations WHERE contact_id=?').get([address.toString()])){
+        acks.push(envelope.envelopeId);
+        continue;
+      }
       await establishSession(store, address, bundle);
 
       const contactId = address.toString();

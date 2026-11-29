@@ -43,9 +43,21 @@ final class ExternalStorageInstrumentation {
             check(zero(master)&&zero(seventh)&&zero(sixth),"RAM key or fragment survived lock");
             rejects(()->vault.open(id,password.toCharArray(),browser));
             rejects(()->vault.open(id,(password+"wrong").toCharArray(),browser,savedCapsule));
+            try{
+                vault.open(id,password.toCharArray(),null,savedCapsule);
+                throw new AssertionError("Missing Share 5 unlocked the vault");
+            }catch(IllegalStateException missing){
+                check("HORCRUX_INCOMPLETE_RESTORE_REQUIRED".equals(missing.getMessage())&&vault.isLocked(),
+                    "Missing Share 5 did not require recovery from the locked state");
+            }
+            results.put(pass("Missing Share 5 fails closed and requests recovery"));
             vault.open(id,password.toCharArray(),browser,capsule);check(vault.status(true).getInt("sharesPresent")==7,"Quorum incomplete");
             check("preserve this message".equals(vault.database().text("SELECT plaintext FROM messages WHERE message_id=?",message)),"History changed on unlock");
             results.put(pass("Cold unlock needs the correct file and credentials; lock zeroes VMK and Shards 6/7"));
+            final byte[] savedStorage=storage;
+            rejects(()->imported.importStorage(savedStorage,id+"-wrong",password.toCharArray(),savedCapsule));
+            rejects(()->imported.importStorage(savedStorage,id,(password+"wrong").toCharArray(),savedCapsule));
+            rejects(()->imported.importStorage(savedStorage,id,password.toCharArray(),null));
             String importedBrowser=imported.importStorage(storage,id,password.toCharArray(),capsule);
             check(user.equals(new NativeSignalStore(imported.database()).userId()),"Account identity changed");
             check("CP-ABCD-1234".equals(imported.database().text("SELECT public_uid FROM account_public WHERE singleton=1")),"Public UID changed");

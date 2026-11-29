@@ -72,7 +72,7 @@ final class SnapshotCodec {
         }finally{if(!complete)result.close();}
     }
     /** Small metadata strings and incremental base64 blobs prevent decompression/string bombs. */
-    private static final class Parser {
+    static final class Parser {
         private final InputStream input;private int next=-2,total;
         Parser(InputStream input){this.input=new BufferedInputStream(input,8192);}
         int peek() throws IOException {if(next==-2){next=input.read();if(next!=-1&&++total>MAX_PLAINTEXT)throw new IOException("snapshot_too_large");}return next;}
@@ -96,15 +96,27 @@ final class SnapshotCodec {
             String text=number.toString();if(!text.matches("-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?"))throw new IOException("invalid_snapshot_number");return Double.parseDouble(text);
         }
         void base64(File file) throws Exception {
-            expect('"');byte[] encoded=new byte[8192];int length=0;boolean padded=false;
             try(FileOutputStream output=new FileOutputStream(file)){
+                base64(output);
+                output.getFD().sync();
+            }
+        }
+        void base64(OutputStream output) throws IOException {
+            expect('"');byte[] encoded=new byte[8192];int length=0;boolean padded=false;
+            try{
                 while(peek()!='"'){
                     int c=character();boolean valid=c>='A'&&c<='Z'||c>='a'&&c<='z'||c>='0'&&c<='9'||c=='+'||c=='/'||c=='=';
-                    if(!valid||padded&&c!='=')throw new IOException("invalid_snapshot_base64");if(c=='=')padded=true;
+                    if(!valid||padded&&c!='=')throw new IOException("invalid_snapshot_base64");
+                    if(c=='=')padded=true;
                     encoded[length++]=(byte)c;
-                    if(length==encoded.length){if(padded&&peek()!='"')throw new IOException("invalid_snapshot_base64");output.write(java.util.Base64.getDecoder().decode(encoded));length=0;}
+                    if(length==encoded.length){
+                        if(padded&&peek()!='"')throw new IOException("invalid_snapshot_base64");
+                        if(output!=null)output.write(java.util.Base64.getDecoder().decode(encoded));
+                        length=0;
+                    }
                 }
-                take();if(length>0)output.write(java.util.Base64.getDecoder().decode(Arrays.copyOf(encoded,length)));output.getFD().sync();
+                take();
+                if(length>0&&output!=null)output.write(java.util.Base64.getDecoder().decode(Arrays.copyOf(encoded,length)));
             }finally{Crypto.wipe(encoded);}
         }
     }

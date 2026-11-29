@@ -12,14 +12,18 @@ final class NativeIo {
     static void directory(File file) throws Exception {if(!file.isDirectory()&&!file.mkdirs())throw new IOException("vault_directory_unavailable");Os.chmod(file.getAbsolutePath(),0700);}
     static byte[] read(InputStream input,int limit) throws Exception {
         try(InputStream stream=input;ByteArrayOutputStream out=new ByteArrayOutputStream()){
-            byte[] buffer=new byte[8192];int n,total=0;while((n=stream.read(buffer))!=-1){total+=n;if(total>limit)throw new IOException("size_limit_exceeded");out.write(buffer,0,n);}return out.toByteArray();
+            byte[] buffer=new byte[8192];
+            try{int n,total=0;while((n=stream.read(buffer))!=-1){total+=n;if(total>limit)throw new IOException("size_limit_exceeded");out.write(buffer,0,n);}return out.toByteArray();}
+            finally{Crypto.wipe(buffer);}
         }
     }
     static byte[] read(File file,int limit) throws Exception {if(file.length()>limit)throw new IOException("size_limit_exceeded");return read(new FileInputStream(file),limit);}
     static JSONObject json(File file,int limit) throws Exception {return new JSONObject(new String(read(file,limit),StandardCharsets.UTF_8));}
-    static void atomic(File file,byte[] bytes) throws Exception {
+    interface FileWriter {void write(OutputStream output) throws Exception;}
+    static void atomic(File file,byte[] bytes) throws Exception {atomic(file,output->output.write(bytes));}
+    static void atomic(File file,FileWriter writer) throws Exception {
         directory(file.getParentFile());AtomicFile atomic=new AtomicFile(file);FileOutputStream output=atomic.startWrite();
-        try{Os.fchmod(output.getFD(),0600);output.write(bytes);output.getFD().sync();atomic.finishWrite(output);}
+        try{Os.fchmod(output.getFD(),0600);writer.write(output);output.getFD().sync();atomic.finishWrite(output);}
         catch(Exception failure){atomic.failWrite(output);throw failure;}
     }
     static void atomic(File file,JSONObject value) throws Exception {atomic(file,Crypto.utf8(value.toString()));}
